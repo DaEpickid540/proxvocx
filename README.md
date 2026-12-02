@@ -77,6 +77,7 @@ off a screen and typed on a phone cannot be misread.
 | `public/js/host-bridge.js` | The seam between the page and its host |
 | `public/js/pc-proxy.js` | Connector: drains the request queue |
 | `public/js/pc-control.js` | Connector: serves screen + replays input |
+| `public/js/session-host.js` | Connector: session listener, owner check and answer handling shared by the three hosts |
 | `public/js/pc-scripted-browser.js` | Connector: serves a real, JS-enabled browser tab |
 | `public/js/proxy-client.js` | Client: enqueue a request, await the response |
 | `public/js/fetch-tunnel.js` | Client: Browser mode's direct fast lane, with fallback to the queue |

@@ -3,60 +3,28 @@
  * video is an offscreen Electron tab (desktop/bridge/scripted-browser.js), and
  * the data channel also carries navigation commands and state.
  */
-import { ref, set, update, remove, onValue, onChildAdded, onChildRemoved, get } from './firebase.js';
+import { ref, set, update, remove } from './firebase.js';
 import { paths } from './paths.js';
-import { iceServers, attachIce, SESSION_MAX_AGE_MS } from './signaling.js';
+import { iceServers, attachIce } from './signaling.js';
 import { INPUT_CHANNEL, isValidEvent, navState as buildNavState } from './input-protocol.js';
 import { short } from './pc-proxy.js';
-import {
-  CODEC_ORDERS, bitrateFor, tuneSender, preferCodecs, applyBitrateHints,
-} from './video-tuning.js';
-
-/** See pc-control.js: a handshake that never completes must not hold a tab open forever. */
-const CONNECT_TIMEOUT_MS = 90_000;
+import { CODEC_ORDERS, bitrateFor, tuneSender, preferCodecs } from './video-tuning.js';
+import { watchSessions, isOwner, acceptAnswer, endUnownedSessions, CONNECT_TIMEOUT_MS } from './session-host.js';
 
 export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, getSettings, onSessionChange }) {
   const active = new Map();
-  /** Sessions accept() is still setting up, and those removed meanwhile. */
-  const pending = new Set();
-  const cancelled = new Set();
-  let stopped = false;
 
-  sweepStaleSessions(db, machineId).catch(() => {});
-
-  const sessionsRef = ref(db, paths.sessions(machineId));
-
-  const stopAdded = onChildAdded(sessionsRef, async (snapshot) => {
-    if (stopped) return;
-    const sessionId = snapshot.key;
-    const session = snapshot.val();
-    if (!session || session.mode !== 'scripted' || active.has(sessionId)) return;
-    if (session.state && session.state !== 'requesting') return;
-
-    pending.add(sessionId);
-    try {
-      await accept(sessionId, session);
-    } catch (err) {
-      log?.(`scripted session ${sessionId.slice(0, 6)} failed: ${err.message}`, 'error');
-      onStat?.('errors', 1);
-      teardown(sessionId, 'it failed to start');
-      await remove(ref(db, paths.session(machineId, sessionId))).catch(() => {});
-    } finally {
-      pending.delete(sessionId);
-      cancelled.delete(sessionId);
-    }
-  }, (err) => log?.(`scripted session listener failed: ${err.message}`, 'error'));
-
-  const stopRemoved = onChildRemoved(sessionsRef, (snapshot) => {
-    if (pending.has(snapshot.key)) cancelled.add(snapshot.key);
-    teardown(snapshot.key, 'the client disconnected');
+  const sessions = watchSessions({
+    db, machineId, active, log, accept, teardown,
+    matches: (session) => session.mode === 'scripted',
+    label: 'scripted session',
+    onFailed: () => onStat?.('errors', 1),
   });
 
   async function accept(sessionId, session) {
     const settings = getSettings?.() || {};
 
-    const ownerSnap = await get(ref(db, paths.owner(machineId, session.clientUid)));
-    if (ownerSnap.val() !== true) {
+    if (!(await isOwner(db, machineId, session.clientUid))) {
       log?.('refused a scripted session from an account this PC is not paired to', 'warn');
       await remove(ref(db, paths.session(machineId, sessionId)));
       return;
@@ -96,7 +64,7 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
     });
 
     // The client may have gone while the tab was opening.
-    if (stopped || cancelled.has(sessionId)) {
+    if (sessions.isCancelled(sessionId)) {
       try { scripted.close(); } catch { /* already closed */ }
       return;
     }
@@ -155,24 +123,11 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
     await update(ref(db, paths.session(machineId, sessionId)), { state: 'offered' });
     if (active.get(sessionId) !== entry) return;
 
-    const stopAnswer = onValue(ref(db, paths.sessionAnswer(machineId, sessionId)), async (snap) => {
-      const answer = snap.val();
-      if (!answer?.sdp || pc.signalingState === 'stable') return;
-      stopAnswer();
-      const hinted = applyBitrateHints(answer.sdp, { maxBitrate: entry.maxBitrate });
-      try {
-        await pc.setRemoteDescription(new RTCSessionDescription({ type: answer.type, sdp: hinted }));
-      } catch (err) {
-        log?.(`bitrate hints rejected (${err.message}) — connecting without them`, 'warn');
-        try {
-          await pc.setRemoteDescription(new RTCSessionDescription(answer));
-        } catch (plainErr) {
-          log?.(`could not accept the answer: ${plainErr.message}`, 'error');
-          teardown(sessionId, 'bad answer');
-        }
-      }
+    entry.stopAnswer = acceptAnswer(db, machineId, sessionId, pc, {
+      maxBitrate: () => entry.maxBitrate,
+      log,
+      onFail: () => teardown(sessionId, 'bad answer'),
     });
-    entry.stopAnswer = stopAnswer;
   }
 
   async function onChannelMessage(sessionId, raw) {
@@ -235,16 +190,11 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
     endAll(why = 'ended on the PC') {
       for (const id of Array.from(active.keys())) teardown(id, why);
     },
-    /** Ends every session whose account is no longer in `owners` (revoked). */
     endUnowned(owners, why = 'that account’s access was revoked') {
-      for (const [id, entry] of Array.from(active.entries())) {
-        if (owners?.[entry.clientUid] !== true) teardown(id, why);
-      }
+      endUnownedSessions(active, owners, teardown, why);
     },
     stop() {
-      stopped = true;
-      stopAdded();
-      stopRemoved();
+      sessions.stop();
       this.endAll('the connector stopped');
     },
   };
@@ -262,17 +212,4 @@ function sizeForAspect({ width, height }, aspect) {
     width: clamp(even(Math.sqrt(pixels * aspect)), 640, 2560),
     height: clamp(even(Math.sqrt(pixels / aspect)), 400, 2000),
   };
-}
-
-/** Sessions whose client vanished mid-handshake would otherwise pile up. */
-async function sweepStaleSessions(db, machineId) {
-  const snapshot = await get(ref(db, paths.sessions(machineId)));
-  const now = Date.now();
-  const dead = [];
-  snapshot.forEach((child) => {
-    if (child.val()?.mode !== 'scripted') return;
-    const createdAt = Number(child.val()?.createdAt) || 0;
-    if (now - createdAt > SESSION_MAX_AGE_MS) dead.push(child.key);
-  });
-  await Promise.all(dead.map((id) => remove(ref(db, paths.session(machineId, id)))));
 }

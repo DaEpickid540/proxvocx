@@ -5,8 +5,10 @@
  * database lane.
  */
 import { paths } from './paths.js';
-import { ref, set, update, onValue } from './firebase.js';
-import { iceServers, attachIce, createSession, closeSession, waitForDescription } from './signaling.js';
+import { ref, onValue } from './firebase.js';
+import {
+  iceServers, attachIce, createSession, closeSession, waitForDescription, answerOffer,
+} from './signaling.js';
 import { proxyRequest, ProxyError } from './proxy-client.js';
 import { FRAME, encodeFrame, decodeFrame, splitBytes, joinParts, toBytes } from './lane-frames.js';
 
@@ -110,11 +112,7 @@ function createFetchTunnel({ db, uid }) {
         if (!stale() && ['failed', 'closed', 'disconnected'].includes(pc?.connectionState)) fail();
       });
 
-      await pc.setRemoteDescription(new RTCSessionDescription({ type: offer.type, sdp: offer.sdp }));
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      await set(ref(db, paths.sessionAnswer(target, sessionId)), { type: answer.type, sdp: answer.sdp });
-      await update(ref(db, paths.session(target, sessionId)), { state: 'answered' });
+      await answerOffer(db, target, sessionId, pc, offer);
     } catch {
       // Any failure just means falling back to the database lane.
       if (!stale()) fail();

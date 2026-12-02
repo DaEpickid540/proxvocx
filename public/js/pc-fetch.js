@@ -31,11 +31,12 @@
  *
  * Supported features are listed in the offer (`features`).
  */
-import { ref, set, update, remove, onValue, onChildAdded, onChildRemoved, get } from './firebase.js';
+import { ref, set, update, remove } from './firebase.js';
 import { paths } from './paths.js';
-import { iceServers, attachIce, SESSION_MAX_AGE_MS } from './signaling.js';
+import { iceServers, attachIce } from './signaling.js';
 import { FRAME, encodeFrame, decodeFrame, splitBytes, joinParts } from './lane-frames.js';
 import { short } from './pc-proxy.js';
+import { watchSessions, isOwner, acceptAnswer, endUnownedSessions, CONNECT_TIMEOUT_MS } from './session-host.js';
 
 export const FETCH_CHANNEL = 'fetch';
 
@@ -53,43 +54,14 @@ const MAX_SOCKETS = 48;
 /** Pause sending above this much queued in the channel, resume below LOW. */
 const BUFFER_HIGH = 4 * 1024 * 1024;
 const BUFFER_LOW = 1 * 1024 * 1024;
-/** A handshake that never completes is released rather than held open forever. */
-const CONNECT_TIMEOUT_MS = 90_000;
 
 export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings }) {
   const active = new Map();
-  /** Sessions accept() is still setting up, and those removed meanwhile. */
-  const pending = new Set();
-  const cancelled = new Set();
-  let stopped = false;
 
-  sweepStaleSessions(db, machineId).catch(() => {});
-
-  const sessionsRef = ref(db, paths.sessions(machineId));
-
-  const stopAdded = onChildAdded(sessionsRef, async (snapshot) => {
-    if (stopped) return;
-    const sessionId = snapshot.key;
-    const session = snapshot.val();
-    if (!session || session.mode !== 'fetch' || active.has(sessionId)) return;
-    if (session.state && session.state !== 'requesting') return;
-
-    pending.add(sessionId);
-    try {
-      await accept(sessionId, session);
-    } catch (err) {
-      log?.(`fetch channel ${sessionId.slice(0, 6)} failed: ${err.message}`, 'error');
-      teardown(sessionId);
-      await remove(ref(db, paths.session(machineId, sessionId))).catch(() => {});
-    } finally {
-      pending.delete(sessionId);
-      cancelled.delete(sessionId);
-    }
-  }, (err) => log?.(`fetch session listener failed: ${err.message}`, 'error'));
-
-  const stopRemoved = onChildRemoved(sessionsRef, (snapshot) => {
-    if (pending.has(snapshot.key)) cancelled.add(snapshot.key);
-    teardown(snapshot.key);
+  const sessions = watchSessions({
+    db, machineId, active, log, accept, teardown,
+    matches: (session) => session.mode === 'fetch',
+    label: 'fetch channel',
   });
 
   // One listener for all sessions; event ids are "sessionId:socketId".
@@ -111,8 +83,7 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
   async function accept(sessionId, session) {
     const settings = getSettings?.() || {};
 
-    const ownerSnap = await get(ref(db, paths.owner(machineId, session.clientUid)));
-    if (ownerSnap.val() !== true) {
+    if (!(await isOwner(db, machineId, session.clientUid))) {
       await remove(ref(db, paths.session(machineId, sessionId)));
       return;
     }
@@ -124,7 +95,7 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
       });
       return;
     }
-    if (stopped || cancelled.has(sessionId)) return;
+    if (sessions.isCancelled(sessionId)) return;
 
     const pc = new RTCPeerConnection({ iceServers: iceServers(settings.turn) });
     const channel = pc.createDataChannel(FETCH_CHANNEL, { ordered: true });
@@ -165,16 +136,9 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
     await update(ref(db, paths.session(machineId, sessionId)), { state: 'offered' });
     if (active.get(sessionId) !== entry) return;
 
-    entry.stopAnswer = onValue(ref(db, paths.sessionAnswer(machineId, sessionId)), async (snap) => {
-      const answer = snap.val();
-      if (!answer?.sdp || pc.signalingState === 'stable') return;
-      entry.stopAnswer?.();
-      try {
-        await pc.setRemoteDescription(new RTCSessionDescription(answer));
-      } catch (err) {
-        log?.(`fetch channel: could not accept the answer: ${err.message}`, 'error');
-        teardown(sessionId);
-      }
+    entry.stopAnswer = acceptAnswer(db, machineId, sessionId, pc, {
+      log,
+      onFail: () => teardown(sessionId),
     });
   }
 
@@ -394,30 +358,14 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
 
   return {
     stop() {
-      stopped = true;
-      stopAdded();
-      stopRemoved();
+      sessions.stop();
       stopWsEvents();
       for (const id of Array.from(active.keys())) teardown(id);
     },
-    /** Closes every lane whose account is no longer in `owners` (revoked). */
     endUnowned(owners) {
-      for (const [id, entry] of Array.from(active.entries())) {
-        if (owners?.[entry.clientUid] !== true) teardown(id);
-      }
+      endUnownedSessions(active, owners, teardown);
     },
   };
-}
-
-async function sweepStaleSessions(db, machineId) {
-  const snapshot = await get(ref(db, paths.sessions(machineId)));
-  const now = Date.now();
-  const dead = [];
-  snapshot.forEach((child) => {
-    if (child.val()?.mode !== 'fetch') return;
-    if (now - (Number(child.val()?.createdAt) || 0) > SESSION_MAX_AGE_MS) dead.push(child.key);
-  });
-  await Promise.all(dead.map((id) => remove(ref(db, paths.session(machineId, id)))));
 }
 
 /** Electron wraps errors from main as "Error invoking remote method 'x': Error: …". */

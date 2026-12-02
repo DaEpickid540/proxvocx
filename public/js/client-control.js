@@ -4,13 +4,14 @@
  * Keyboard capture is explicit (click to take, Escape to release) so browser
  * and PC shortcuts don't fight.
  */
-import { ref, set, update } from './firebase.js';
 import { paths } from './paths.js';
-import { iceServers, attachIce, createSession, closeSession, waitForDescription } from './signaling.js';
+import {
+  iceServers, attachIce, createSession, closeSession, waitForDescription, answerOffer,
+} from './signaling.js';
 import {
   INPUT_CHANNEL, FAST_INPUT_CHANNEL, pointer, pointerRel, wheel, text as textEvent,
   clipboard as clipboardEvent, buttonFromEvent, setFps, switchDisplay, keysUp,
-  streamMode as streamModeEvent, setResolution as setResolutionEvent, modifierMask,
+  streamMode as streamModeEvent, setResolution as setResolutionEvent, modifierMask, videoPoint,
 } from './input-protocol.js';
 import { loadRemap, resolveKey } from './key-remap.js';
 
@@ -181,14 +182,7 @@ export function createControlViewer({ db, uid, getMachineId, elements, onState, 
         }
       });
 
-      await pc.setRemoteDescription(new RTCSessionDescription({ type: offer.type, sdp: offer.sdp }));
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      await set(ref(db, paths.sessionAnswer(machineId, sessionId)), {
-        type: answer.type,
-        sdp: answer.sdp,
-      });
-      await update(ref(db, paths.session(machineId, sessionId)), { state: 'answered' });
+      await answerOffer(db, machineId, sessionId, pc, offer);
     } catch (err) {
       if (mine !== attempt) return;
       await teardown();
@@ -318,27 +312,7 @@ export function createControlViewer({ db, uid, getMachineId, elements, onState, 
     else if (!moveTimer) moveTimer = setTimeout(flushPointer, wait);
   }
 
-  /**
-   * Maps a pointer position inside the letterboxed <video> to 0..1 of the
-   * remote screen, subtracting the bars `object-fit` leaves.
-   */
-  function toScreenPoint(event) {
-    const rect = video.getBoundingClientRect();
-    const videoRatio = (video.videoWidth || screen.width) / (video.videoHeight || screen.height);
-    const boxRatio = rect.width / rect.height;
-
-    let drawWidth = rect.width;
-    let drawHeight = rect.height;
-    if (boxRatio > videoRatio) drawWidth = rect.height * videoRatio;
-    else drawHeight = rect.width / videoRatio;
-
-    const offsetX = (rect.width - drawWidth) / 2;
-    const offsetY = (rect.height - drawHeight) / 2;
-
-    const x = (event.clientX - rect.left - offsetX) / drawWidth;
-    const y = (event.clientY - rect.top - offsetY) / drawHeight;
-    return { x, y, inside: x >= 0 && x <= 1 && y >= 0 && y <= 1 };
-  }
+  const toScreenPoint = (event) => videoPoint(video, screen, event);
 
   function bindInput() {
     // pointerrawupdate (Chromium, secure contexts) fires without waiting for the

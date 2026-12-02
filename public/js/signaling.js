@@ -3,7 +3,7 @@
  * through Firebase; media and input are peer-to-peer. The PC (host) makes the
  * offer and opens the data channel; the viewer creates the session and answers.
  */
-import { ref, push, set, remove, onValue, onChildAdded, onDisconnect } from './firebase.js';
+import { ref, push, set, update, remove, onValue, onChildAdded, onDisconnect } from './firebase.js';
 import { paths } from './paths.js';
 
 export const ICE_SERVERS = [
@@ -145,6 +145,15 @@ export function closeSession(db, machineId, sessionId) {
   return remove(ref(db, path))
     .catch(() => {})
     .then(() => onDisconnect(ref(db, path)).cancel().catch(() => {}));
+}
+
+/** Viewer side: applies the PC's offer and writes the answer. */
+export async function answerOffer(db, machineId, sessionId, pc, offer) {
+  await pc.setRemoteDescription(new RTCSessionDescription({ type: offer.type, sdp: offer.sdp }));
+  const answer = await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  await set(ref(db, paths.sessionAnswer(machineId, sessionId)), { type: answer.type, sdp: answer.sdp });
+  await update(ref(db, paths.session(machineId, sessionId)), { state: 'answered' });
 }
 
 /** Sessions nobody cleaned up — swept by the PC when it comes online. */

@@ -161,6 +161,26 @@ export function isValidEvent(event) {
   }
 }
 
+/**
+ * Maps a pointer event over a letterboxed <video> to 0..1 of the remote
+ * screen, subtracting the bars `object-fit: contain` leaves. `screen` is the
+ * fallback size until the video reports its own.
+ */
+export function videoPoint(video, screen, event) {
+  const rect = video.getBoundingClientRect();
+  const videoRatio = (video.videoWidth || screen.width) / (video.videoHeight || screen.height);
+  const boxRatio = rect.width / rect.height;
+
+  let drawWidth = rect.width;
+  let drawHeight = rect.height;
+  if (boxRatio > videoRatio) drawWidth = rect.height * videoRatio;
+  else drawHeight = rect.width / videoRatio;
+
+  const x = (event.clientX - rect.left - (rect.width - drawWidth) / 2) / drawWidth;
+  const y = (event.clientY - rect.top - (rect.height - drawHeight) / 2) / drawHeight;
+  return { x, y, inside: x >= 0 && x <= 1 && y >= 0 && y <= 1 };
+}
+
 const isUnit = (n) => Number.isFinite(n) && n >= 0 && n <= 1;
 const clamp01 = (n) => (Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0);
 

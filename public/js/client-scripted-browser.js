@@ -4,11 +4,12 @@
  * go/back/forward/reload and the host reports URL, title and history.
  * Keyboard input is forwarded only while the video has focus.
  */
-import { ref, set, update } from './firebase.js';
 import { paths } from './paths.js';
-import { iceServers, attachIce, createSession, closeSession, waitForDescription } from './signaling.js';
 import {
-  INPUT_CHANNEL, pointer, wheel, key, buttonFromEvent,
+  iceServers, attachIce, createSession, closeSession, waitForDescription, answerOffer,
+} from './signaling.js';
+import {
+  INPUT_CHANNEL, pointer, wheel, key, buttonFromEvent, videoPoint,
   navGo, navBack, navForward, navReload, pageAspect,
 } from './input-protocol.js';
 import { normaliseUrl } from './client-browser.js';
@@ -123,11 +124,7 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
         }
       });
 
-      await pc.setRemoteDescription(new RTCSessionDescription({ type: offer.type, sdp: offer.sdp }));
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      await set(ref(db, paths.sessionAnswer(machineId, sessionId)), { type: answer.type, sdp: answer.sdp });
-      await update(ref(db, paths.session(machineId, sessionId)), { state: 'answered' });
+      await answerOffer(db, machineId, sessionId, pc, offer);
     } catch (err) {
       if (mine !== attempt) return;
       await teardown();
@@ -217,20 +214,7 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
     try { channel.send(JSON.stringify(event)); } catch { /* buffer full — drop it */ }
   };
 
-  function toScreenPoint(event) {
-    const rect = video.getBoundingClientRect();
-    const videoRatio = (video.videoWidth || screen.width) / (video.videoHeight || screen.height);
-    const boxRatio = rect.width / rect.height;
-    let drawWidth = rect.width;
-    let drawHeight = rect.height;
-    if (boxRatio > videoRatio) drawWidth = rect.height * videoRatio;
-    else drawHeight = rect.width / videoRatio;
-    const offsetX = (rect.width - drawWidth) / 2;
-    const offsetY = (rect.height - drawHeight) / 2;
-    const x = (event.clientX - rect.left - offsetX) / drawWidth;
-    const y = (event.clientY - rect.top - offsetY) / drawHeight;
-    return { x, y, inside: x >= 0 && x <= 1 && y >= 0 && y <= 1 };
-  }
+  const toScreenPoint = (event) => videoPoint(video, screen, event);
 
   function bindInput() {
     video.addEventListener('pointermove', (event) => {
