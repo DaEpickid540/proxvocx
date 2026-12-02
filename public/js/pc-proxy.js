@@ -1,12 +1,7 @@
 /**
- * The proxy half of the connector: drains `machines/{id}/requests`, hands each
- * one to the native host to fetch, and writes the result back to
- * `machines/{id}/responses`.
- *
- * The page never fetches anything itself — it has no way around CORS. All it
- * does is move work between Firebase and the desktop shell, with a small
- * concurrency window so a burst of subresource requests from the mini browser
- * cannot swamp the machine.
+ * Proxy, connector side: drains `machines/{id}/requests`, fetches each through
+ * the desktop host (the page can't bypass CORS), and writes
+ * `machines/{id}/responses`. Concurrency is capped.
  */
 import { ref, set, remove, onChildAdded } from './firebase.js';
 import { paths } from './paths.js';
@@ -44,8 +39,7 @@ export function startProxyServer({ db, machineId, bridge, log, onStat, getSettin
   }
 
   async function handle({ id, payload }) {
-    // Whatever happens the request node goes away, so a malformed entry can
-    // never loop the connector.
+    // Always remove the request node so a malformed entry can't loop.
     const finish = async (response) => {
       try {
         await set(ref(db, paths.response(machineId, id)), response);
@@ -135,7 +129,7 @@ function failure(message, errorCode) {
   };
 }
 
-function short(url) {
+export function short(url) {
   try {
     const parsed = new URL(url);
     const path = parsed.pathname.length > 28 ? `${parsed.pathname.slice(0, 27)}…` : parsed.pathname;

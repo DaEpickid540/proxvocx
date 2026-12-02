@@ -89,6 +89,7 @@ off a screen and typed on a phone cannot be misread.
 | `public/js/client-browser.js` | The script-free mini browser and its HTML rewriter |
 | `public/js/client-control.js` | The remote desktop viewer |
 | `public/js/client-scripted-browser.js` | The viewer for a real, scripted browser tab |
+| `public/js/browser-chrome.js` | Overlay, progress bar and padlock shared by the three Browser-mode engines |
 | `public/js/signaling.js` | WebRTC handshake over RTDB |
 | `public/js/input-protocol.js` | The input (and nav command) wire format |
 | `public/js/key-remap.js` | Viewer-side key remapping rules (per device) |

@@ -1,17 +1,13 @@
 /**
- * The 'scripted' half of the connector: Browser mode with JavaScript turned
- * on. Structurally this mirrors pc-control.js almost exactly — same session
- * acceptance, same WebRTC offer/answer dance — but the video source is a real
- * Electron browser tab (see host-bridge.js `openScriptedBrowser`, backed by
- * desktop/bridge/scripted-browser.js) instead of the whole desktop, and the
- * data channel additionally carries navigation commands both ways: the
- * client sends go/back/forward/reload, the host pushes back the real
- * browser's URL, title, and history state after every navigation.
+ * Browser mode with JavaScript on, connector side. Like pc-control.js, but the
+ * video is an offscreen Electron tab (desktop/bridge/scripted-browser.js), and
+ * the data channel also carries navigation commands and state.
  */
 import { ref, set, update, remove, onValue, onChildAdded, onChildRemoved, get } from './firebase.js';
 import { paths } from './paths.js';
 import { iceServers, attachIce, SESSION_MAX_AGE_MS } from './signaling.js';
 import { INPUT_CHANNEL, isValidEvent, navState as buildNavState } from './input-protocol.js';
+import { short } from './pc-proxy.js';
 import {
   CODEC_ORDERS, bitrateFor, tuneSender, preferCodecs, applyBitrateHints,
 } from './video-tuning.js';
@@ -80,10 +76,7 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
 
     log?.(`incoming scripted session ${sessionId.slice(0, 6)} · ${short(session.url)}`, 'good');
 
-    // Declared before openScriptedBrowser so the onNavState closure below
-    // closes over a real binding rather than a not-yet-declared const —
-    // nav state cannot arrive before the browser has loaded something, but
-    // there is no reason to depend on that timing being true.
+    // Declared early because the onNavState callback below refers to it.
     let entry;
 
     const page = {
@@ -111,11 +104,7 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
     const pc = new RTCPeerConnection({ iceServers: iceServers(settings.turn) });
     for (const track of scripted.stream.getTracks()) pc.addTrack(track, scripted.stream);
 
-    // Same treatment pc-control.js gives the desktop stream. A browser tab is
-    // if anything the stronger case for it: it is text almost end to end, and
-    // it has already been through one lossy pass as a JPEG before WebRTC sees
-    // it, so there is nothing here for a codec left on its camera-video
-    // defaults to be forgiving about.
+    // Same encoder tuning as pc-control.js; the page is mostly text.
     const videoTransceiver = pc.getTransceivers().find((t) => t.sender?.track?.kind === 'video');
     preferCodecs(videoTransceiver, CODEC_ORDERS[settings.codec] || CODEC_ORDERS.auto);
 
@@ -186,8 +175,6 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
     entry.stopAnswer = stopAnswer;
   }
 
-  /* ── data channel: input + navigation ─────────────────────────── */
-
   async function onChannelMessage(sessionId, raw) {
     const entry = active.get(sessionId);
     if (!entry) return;
@@ -216,8 +203,6 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
       log?.(`scripted input rejected: ${err.message}`, 'warn');
     }
   }
-
-  /* ── teardown ──────────────────────────────────────────────────── */
 
   function teardown(sessionId, why) {
     const entry = active.get(sessionId);
@@ -266,16 +251,8 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
 }
 
 /**
- * The configured page size, reshaped to the viewer's aspect ratio.
- *
- * The pixel count is held roughly constant, so the PC renders and encodes
- * about as much as the chosen "Page size" asked for however wide or tall the
- * viewer's stage happens to be — what changes is only the shape, which is what
- * decides whether the picture fills the stage or arrives inside black bars.
- * The bounds stop a very long or very narrow window turning a modest budget
- * into an absurd viewport for the site being rendered. The tall end is
- * generous enough to cover a phone held upright in fullscreen, which is
- * otherwise the one common shape that would still show bars.
+ * The configured page size reshaped to the viewer's aspect ratio, keeping the
+ * pixel count roughly constant. Bounded so extreme shapes stay sensible.
  */
 function sizeForAspect({ width, height }, aspect) {
   const pixels = width * height;
@@ -285,15 +262,6 @@ function sizeForAspect({ width, height }, aspect) {
     width: clamp(even(Math.sqrt(pixels * aspect)), 640, 2560),
     height: clamp(even(Math.sqrt(pixels / aspect)), 400, 2000),
   };
-}
-
-function short(url) {
-  try {
-    const parsed = new URL(url);
-    return `${parsed.host}${parsed.pathname}`.slice(0, 48);
-  } catch {
-    return String(url).slice(0, 48);
-  }
 }
 
 /** Sessions whose client vanished mid-handshake would otherwise pile up. */

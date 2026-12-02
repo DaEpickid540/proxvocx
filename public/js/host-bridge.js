@@ -1,14 +1,7 @@
 /**
- * The seam between the PC page and whatever is hosting it.
- *
- * Loaded from Firebase Hosting in a browser tab, `window.proxvocx` is absent
- * and this degrades to a read-only host: it can still pair and report status,
- * but it cannot fetch cross-origin, capture the screen without a picker, or
- * move the mouse. Loaded inside the desktop app, the preload script supplies
- * all three and the very same page becomes a full connector.
- *
- * Everything the page needs to know about its host is behind `hostBridge` so
- * there is exactly one place to look when adding a native capability.
+ * Everything the PC page knows about its host. In a browser tab
+ * (`window.proxvocx` absent) it can pair and report status only; in the
+ * desktop app the preload adds cross-origin fetch, silent capture and input.
  */
 
 const native = typeof window !== 'undefined' ? window.proxvocx : undefined;
@@ -45,10 +38,7 @@ export const hostBridge = {
     websockets: !!native?.wsOpen,
   },
 
-  /**
-   * Refreshes the capability flags that can only be settled by asking the
-   * host (the input backend may be missing its optional native module).
-   */
+  /** Refreshes flags only the host can answer (e.g. whether the native input module loaded). */
   async probe() {
     if (native?.inputAvailable) {
       try {
@@ -86,10 +76,7 @@ export const hostBridge = {
     return [];
   },
 
-  /**
-   * Returns a MediaStream of the screen. In the desktop app this picks the
-   * requested source outright; in a browser it raises the native picker.
-   */
+  /** A MediaStream of the screen: the chosen source in the desktop app, the system picker in a browser. */
   async captureScreen({ sourceId = null, maxHeight = 1080, frameRate = 60 } = {}) {
     if (native?.listScreenSources) {
       const sources = await native.listScreenSources();
@@ -103,13 +90,8 @@ export const hostBridge = {
           mandatory: {
             chromeMediaSource: 'desktop',
             chromeMediaSourceId: chosen.id,
-            // The legacy `mandatory` path has no notion of "and keep the
-            // aspect ratio". Given a height cap and nothing else it reaches
-            // for Chromium's default 1920x1080 shape, so anything that is not
-            // 16:9 — an ultrawide, a monitor in portrait — arrives with the
-            // bars baked into the frame and the real pixels squeezed into
-            // whatever is left. Deriving the width cap from the display's own
-            // bounds leaves the height as the only real limit.
+            // The legacy constraint path ignores aspect ratio, so derive the
+            // width cap from the display or non-16:9 screens get letterboxed.
             maxWidth: widthCapFor(chosen, maxHeight),
             maxHeight,
             maxFrameRate: frameRate,
@@ -122,8 +104,7 @@ export const hostBridge = {
     }
     return navigator.mediaDevices.getDisplayMedia({
       audio: false,
-      // `ideal` as well as `max`: a bare maximum is a permission to go slower,
-      // and the picker will happily hand back 5 fps without one.
+      // Without `ideal` the picker may deliver a very low frame rate.
       video: { height: { max: maxHeight }, frameRate: { ideal: frameRate, max: frameRate } },
     });
   },
@@ -167,13 +148,9 @@ export const hostBridge = {
   },
 
   /**
-   * Opens a real, scripted browser tab on the PC and returns a live
-   * MediaStream of its pixels — full JavaScript, full WebSocket support,
-   * because it is a genuine Chromium tab, not a reconstruction. Frames
-   * arrive over IPC as JPEGs and are painted onto a canvas whose
-   * `captureStream()` is what actually gets handed to WebRTC; that canvas
-   * indirection is the only way to turn "IPC delivers a still image
-   * periodically" into something WebRTC can treat as a video track.
+   * Opens a real scripted browser tab on the PC and returns a MediaStream of
+   * it. JPEG frames arrive over IPC and are painted to a canvas whose
+   * captureStream() feeds WebRTC.
    */
   async openScriptedBrowser(sessionId, url, {
     width = 1600, height = 1000, frameRate = 30, quality = 92, onNavState,
@@ -200,20 +177,8 @@ export const hostBridge = {
       [track] = stream.getVideoTracks();
     }
 
-    /* Only ever the newest frame, and only ever one decode at a time.
-     *
-     * Starting a decode per arriving frame — which is what this did — has two
-     * failure modes, and both of them read as lag rather than as dropped
-     * frames. Decodes that cannot keep up simply queue, so the delay between
-     * something happening on the page and it appearing here grows without
-     * bound: you end up watching the past. And `createImageBitmap` promises
-     * are not ordered with respect to each other, so a slow older frame can
-     * resolve after a fast newer one and paint the picture backwards.
-     *
-     * Holding one slot for the latest frame and draining it in a loop fixes
-     * both: what gets drawn is always the most recent frame that arrived, in
-     * order, and everything superseded while a decode was running is dropped
-     * without paying to decode it. */
+    // Keep only the newest frame and decode one at a time, so decodes can't
+    // queue up (growing lag) or resolve out of order.
     let latest = null;
     let decoding = false;
 
@@ -284,11 +249,7 @@ export const hostBridge = {
   },
 };
 
-/**
- * The width that goes with `maxHeight` on this display, rounded to an even
- * number because video encoders work in 2x2 blocks and an odd dimension costs
- * a rescale. Falls back to 16:9 when the shell did not report bounds.
- */
+/** Width cap for `maxHeight` on this display, rounded even for the encoder. 16:9 if bounds are unknown. */
 function widthCapFor(source, maxHeight) {
   const { width, height } = source?.bounds || {};
   const aspect = width && height ? width / height : 16 / 9;

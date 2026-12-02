@@ -1,11 +1,8 @@
 /**
- * The PC connector's controller.
- *
- * The same code drives the Firebase-hosted page and the desktop app's window;
- * `hostBridge` is the only thing that knows the difference. Its job:
- * register this machine, keep presence fresh, get itself paired to one or
- * more accounts (several Google accounts can share the same PC), and then
- * serve those accounts' proxy requests and sessions.
+ * PC connector controller, shared by the hosted page and the desktop app
+ * (`hostBridge` hides the difference). Registers the machine, keeps presence
+ * fresh, pairs with one or more Google accounts, and serves their requests
+ * and sessions.
  */
 import {
   initFirebase,
@@ -39,29 +36,18 @@ const DEFAULT_SETTINGS = {
   allowInput: true,
   allowProxy: true,
   maxHeight: 1080,
-  // 30 reads as a stutter on a desktop, where the eye is tracking a cursor and
-  // a text caret rather than a moving subject. The encoder only spends bits on
-  // frames that actually changed, so on a mostly-still screen the extra 30 are
-  // close to free.
+  // 30 fps stutters when following a cursor; unchanged frames cost almost nothing.
   frameRate: 60,
-  // 'text' refuses to ever reduce resolution, so the first congestion is paid
-  // for entirely in frame rate — which on ordinary wifi is most of the time,
-  // and reads as a sharp picture that moves in lurches. 'balanced' is the
-  // better default for driving a desktop; 'text' is still there for reading.
+  // 'text' never lowers resolution, so on wifi it stutters. 'balanced' suits desktop use.
   streamMode: 'balanced',
   codec: 'auto',
-  // Browser mode with JavaScript on. The page is rendered offscreen at this
-  // size, so it is both the sharpness and the layout the site sees — 16:10,
-  // matching the shape the viewer's stage expects.
+  // Scripted browser render width (16:10). Sets both sharpness and the layout the site sees.
   scriptedWidth: 1600,
   scriptedHeight: 1000,
-  // 60, not 30: scrolling is most of what anyone does in a browser, and at 30
-  // it reads as judder. Paints only happen when the page changes, so a still
-  // page costs nothing extra.
+  // Scrolling judders at 30; a still page costs nothing extra.
   scriptedFrameRate: 60,
   scriptedQuality: 92,
-  // Bumped when a default changes enough that stores saved under the old one
-  // should be moved onto it once (see boot()).
+  // Bump when a default changes enough to migrate old stores (see boot()).
   settingsRev: 2,
   screenSourceId: null,
   autoLaunch: false,
@@ -81,8 +67,6 @@ const state = {
   pairing: null,
   heartbeat: null,
 };
-
-/* ── logging ─────────────────────────────────────────────────── */
 
 const logHost = $('#log');
 const LOG_LIMIT = 300;
@@ -111,8 +95,6 @@ function renderStats() {
   $('#statErrors').textContent = state.stats.errors.toLocaleString();
 }
 
-/* ── status chrome ───────────────────────────────────────────── */
-
 function setStatus(text, tone = 'idle') {
   $('#statusPill').textContent = text;
   const dot = $('#statusDot');
@@ -120,8 +102,6 @@ function setStatus(text, tone = 'idle') {
   dot.classList.toggle('logo-dot--idle', tone === 'idle');
   hostBridge.reportStatus({ text, tone });
 }
-
-/* ── capabilities panel ──────────────────────────────────────── */
 
 function renderCapabilities() {
   const caps = hostBridge.capabilities;
@@ -187,8 +167,6 @@ function renderCapabilities() {
   $('#browserNotice').hidden = hostBridge.isDesktop;
 }
 
-/* ── pairing panel ───────────────────────────────────────────── */
-
 let countdownTimer = null;
 
 async function enterPairingMode() {
@@ -202,10 +180,8 @@ async function enterPairingMode() {
 }
 
 /**
- * Publishes one code and watches for it to be claimed, writing progress into
- * whatever `codeEl`/`countdownEl` are handed in — the dedicated unpaired
- * panel and the "add another account" modal are the same flow pointed at
- * different DOM.
+ * Publishes a pairing code and waits for it to be claimed. Used by both the
+ * unpaired panel and the "add another account" modal.
  */
 async function runPairingFlow({ codeEl, countdownEl, onPaired, onError }) {
   clearInterval(countdownTimer);
@@ -314,8 +290,6 @@ function openAddAccountModal() {
     }
   });
 }
-
-/* ── paired mode ─────────────────────────────────────────────── */
 
 function enterPairedMode() {
   clearInterval(countdownTimer);
@@ -430,8 +404,6 @@ async function revokeOwner(uid) {
   }
 }
 
-/* ── settings ────────────────────────────────────────────────── */
-
 /** One switch with its name and a line of explanation. `onChange(next)` may be async. */
 function switchRow({ name, detail, checked, disabled = false, onChange }) {
   const button = el('button', {
@@ -455,8 +427,7 @@ function switchRow({ name, detail, checked, disabled = false, onChange }) {
   );
 }
 
-/** Tabs for a modal. Every panel is built up front and only shown or hidden, so
- *  its controls keep their state when you switch away and back. */
+/** Tabs for a modal. All panels are built up front so their state survives switching. */
 function tabbed(panels) {
   const bar = el('div', { class: 'tabs', role: 'tablist' });
   const tabs = [];
@@ -557,8 +528,7 @@ async function openSettings() {
       ['smooth', 'Prefer smoothness (H.264)'],
     ]);
 
-    // Width alone, with the height derived: every option is 16:10, and letting
-    // the two drift apart only produces a letterboxed picture nobody asked for.
+    // Width only; height follows from the fixed 16:10 shape.
     const pageSize = settingSelect('scriptedWidth', [
       [1280, '1280 x 800 · lightest'],
       [1600, '1600 x 1000 · balanced'],
@@ -721,12 +691,8 @@ async function unpairSelf() {
   }
 }
 
-/* ── registration & presence ─────────────────────────────────── */
-
 async function registerMachine(attempt = 0) {
-  // Each retry below mints a new id. If the rules refuse every id (e.g. they
-  // are not deployed, or this account's provider is not allowed), retrying
-  // forever would just hammer the database and grow the stack.
+  // Each retry mints a new id; give up after three rather than loop if the rules refuse all of them.
   if (attempt >= 3) {
     throw new Error('the database refused to register this machine — check that the rules are deployed and you signed in with Google');
   }
@@ -735,8 +701,7 @@ async function registerMachine(attempt = 0) {
   const snapshot = await get(machineRef).catch(() => null);
 
   if (snapshot?.exists() && snapshot.val().deviceUid && snapshot.val().deviceUid !== uid) {
-    // The stored machine id belongs to a device account we have lost — start
-    // over rather than fighting the rules on every write.
+    // The stored id belongs to a lost device account; start over.
     log('this machine id belongs to another device account, re-registering', 'warn');
     state.machineId = generateMachineId();
     await hostBridge.saveStore({ machineId: state.machineId });
@@ -756,13 +721,8 @@ async function registerMachine(attempt = 0) {
       });
       log('registered this machine');
     } catch (err) {
-      // A read denied by the rules looks identical to "does not exist yet"
-      // from here — the get() above cannot tell "brand new id" from "this id
-      // belongs to a different identity" (e.g. a stale id from before
-      // Google-only auth, whose deviceUid can never sign in again). If the
-      // create-write also fails, it is the latter: the node really does
-      // exist server-side, just not under this identity. Stop fighting the
-      // rules for a name that is not ours and mint a fresh one instead.
+      // A rules-denied read looks like "doesn't exist", so a failed create
+      // means the id belongs to another identity (e.g. pre-Google-auth). Mint a new one.
       log(`could not claim machine id ${state.machineId} (${err.code || err.message}) — it belongs to a different identity, generating a new one`, 'warn');
       state.machineId = generateMachineId();
       await hostBridge.saveStore({ machineId: state.machineId });
@@ -798,13 +758,7 @@ async function startPresence() {
   });
 }
 
-/* ── sign-in gate ────────────────────────────────────────────── */
-
-/**
- * There is no anonymous fallback any more, and `signInWithPopup` needs a
- * genuine user gesture — so boot stalls here, showing a button, until
- * somebody actually clicks it.
- */
+/** signInWithPopup needs a user gesture, so boot waits on a button. */
 function signInGate() {
   $('#bootSpinner').hidden = true;
   $('#bootLabel').hidden = true;
@@ -831,8 +785,6 @@ function signInGate() {
   });
 }
 
-/* ── boot ────────────────────────────────────────────────────── */
-
 async function main() {
   document.body.dataset.shell = hostBridge.isDesktop ? 'desktop' : 'browser';
   $('#shellBadge').textContent = hostBridge.isDesktop
@@ -857,15 +809,9 @@ async function main() {
   $('#bootLabel').textContent = 'Checking sign-in…';
   let restored = await waitForAuth(state.auth);
 
-  // Firebase reads its stored session once, moments after the page loads, and
-  // never looks again. On the first start after an installer has replaced a
-  // running copy of the app that read lands while the browser storage layer is
-  // still coming up, so it returns nothing even though the session is on disk
-  // — and the connector then waits at a Google prompt on a machine nobody is
-  // sitting at, which is exactly when a PC needs to come back by itself.
-  // Re-running the read a few seconds later is what actually recovers it; a
-  // reload is the only way to make Firebase do that. Bounded, and only on the
-  // desktop host, so a genuinely signed-out PC still ends up at the prompt.
+  // After an in-place update Firebase can read its stored session before
+  // storage is ready and find nothing. A bounded reload (desktop only) recovers
+  // it; a PC that is really signed out still lands on the prompt.
   if (!restored && hostBridge.isDesktop) {
     let attempt = 0;
     try { attempt = Number(sessionStorage.getItem('proxvocx.authRetries') || '0'); } catch { attempt = 99; }
@@ -886,16 +832,11 @@ async function main() {
   state.machineId = store.machineId || generateMachineId();
   state.machineName = store.machineName || (await hostBridge.defaultName());
   state.settings = { ...DEFAULT_SETTINGS, ...(store.settings || {}) };
-  // A frame rate saved before this release was never chosen by anyone — there
-  // was no control for it, so every store holds the old 30 default and would
-  // otherwise pin the stream to it forever. `streamMode` only exists from the
-  // same release, so its absence is what dates the store.
+  // Stores without `streamMode` predate the frame-rate control, so their 30 fps was never chosen.
   if (store.settings && !store.settings.streamMode) {
     state.settings.frameRate = DEFAULT_SETTINGS.frameRate;
   }
-  // Every store before rev 2 holds the old 30 fps scripted default, because
-  // settings are saved whole. Move those onto 60 once; anything else was a
-  // real choice and is left alone, and so is a 30 chosen after this.
+  // Pre-rev-2 stores hold the old 30 fps scripted default; move them to 60 once.
   if (store.settings && !(store.settings.settingsRev >= 2)) {
     if (state.settings.scriptedFrameRate === 30) state.settings.scriptedFrameRate = DEFAULT_SETTINGS.scriptedFrameRate;
     state.settings.settingsRev = DEFAULT_SETTINGS.settingsRev;
@@ -913,24 +854,14 @@ async function main() {
   $('#boot').hidden = true;
   log(`connector up as ${state.machineName}`, 'good');
 
-  // Ownership drives the whole UI: nobody paired shows a code, at least one
-  // owner starts work. The set can change shape after that too — adding or
-  // revoking an account — without ever leaving paired mode.
-  //
-  // Which mode we are in is tracked explicitly rather than inferred from
-  // "did the owner set just become non-empty": registerMachine() has already
-  // populated state.owners by the time this subscribes, so on an
-  // already-paired PC that transition never happens. That left the connector
-  // silently half-started — the paired cards stayed hidden, the status pill
-  // stayed on "Connecting…", and startControlHost() (which lives in
-  // enterPairedMode) never ran, so client sessions were never answered.
+  // No owners shows a pairing code; any owner starts work. Track the mode
+  // explicitly: registerMachine() has already filled state.owners before this
+  // subscribes, so there may never be an empty→non-empty transition.
   let uiMode = null;
   onValue(ref(state.db, paths.owners(state.machineId)), (snapshot) => {
     const owners = snapshot.val() || {};
     state.owners = owners;
-    // Revoking an account has to cut it off now, not at its next session:
-    // a session it already has open would otherwise keep its screen and its
-    // input until it chose to disconnect.
+    // Revocation ends that account's open sessions immediately.
     state.control?.endUnowned(owners);
     state.scripted?.endUnowned(owners);
     state.fetchHost?.endUnowned(owners);

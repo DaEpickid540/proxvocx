@@ -1,77 +1,49 @@
 /**
- * The wire format for remote input, shared by the viewer that produces the
- * events and the connector that replays them.
- *
- * Pointer positions are normalised to 0..1 across the captured screen, never
- * pixels: the viewer's window is almost never the size of the PC's display,
- * and normalising means neither side has to know the other's resolution.
- *
- * Messages travel over the WebRTC data channel as compact JSON. The keys are
- * short because a drag can emit a couple of hundred of them a second.
+ * Wire format for remote input, shared by the viewer and the connector.
+ * Pointer positions are normalised to 0..1 so neither side needs the other's
+ * resolution. Keys are short because a drag sends hundreds of these a second.
  */
 
 export const INPUT_CHANNEL = 'input';
 
 /**
- * A second channel, unordered and never retransmitted, that carries nothing
- * but absolute pointer moves.
- *
- * On the reliable, ordered channel one lost packet holds up everything behind
- * it until the retransmit lands — a round trip or more on wifi — and then the
- * whole backlog is replayed at once. For a click that is exactly right. For a
- * cursor position it is the definition of lag: every move after the loss
- * waits for a move that is already out of date. Here a lost move simply never
- * arrives, and the next one (a few milliseconds later) supersedes it anyway.
- *
- * Moves carry a sequence number (`s`) shared with the reliable channel's
- * pointer events, so the host can throw away one that arrives after something
- * newer — unordered delivery means that does happen.
+ * Unordered, unreliable channel for absolute pointer moves only. On the
+ * ordered channel one lost packet stalls every move behind it; here a lost
+ * move is simply superseded by the next. `s` (shared with the reliable
+ * channel) lets the host drop moves that arrive out of order.
  */
 export const FAST_INPUT_CHANNEL = 'input-fast';
 
-/** Pointer: move, press, release, click, double click. `seq` orders pointer
- *  events across the two channels; see FAST_INPUT_CHANNEL. */
+/** `seq` orders pointer events across both channels. */
 export const pointer = (action, x, y, button = 'left', rel = false, seq) => ({
   t: 'p', a: action, x: clamp01(x), y: clamp01(y), b: button,
   ...(rel ? { rel: true } : {}),
   ...(Number.isFinite(seq) ? { s: seq } : {}),
 });
 
-/** Relative pointer motion under Pointer Lock — for FPS-style games. */
+/** Relative motion under Pointer Lock. */
 export const pointerRel = (dx, dy) => ({ t: 'pr', dx: Math.round(dx), dy: Math.round(dy) });
 
-/** Ask the host to change its live capture frame rate, without reconnecting. */
+/** Change the host's capture frame rate live. */
 export const setFps = (value) => ({ t: 'fps', v: value });
 
-/**
- * Ask the host to send a smaller picture — `v` is the target height in pixels,
- * or 0 for whatever it captures. Applied as an encoder-side downscale, so it
- * takes effect instantly and needs no re-capture (and therefore works on a
- * browser-hosted connector too). Fewer pixels is less for the PC to encode,
- * less for the link to carry, and less for a modest Chromebook to decode —
- * any one of which can be the reason a stream stutters.
- */
+/** Target picture height in pixels (0 = native). Applied as an encoder downscale, so it is instant. */
 export const setResolution = (height) => ({ t: 'res', v: Math.round(Number(height) || 0) });
 
-/** Ask the host to switch which display it is capturing, without reconnecting. */
+/** Switch the captured display live. */
 export const switchDisplay = (id) => ({ t: 'disp', id: String(id) });
 
 /**
- * Ask the scripted browser to re-render at this width/height ratio.
- *
- * A shape, not a size: how many pixels to spend is the PC's decision (its
- * "Page size" setting is a rendering budget), while only the viewer knows what
- * shape its stage is. Sending the ratio lets the host keep the budget and
- * still hand back a picture that fills the stage instead of one letterboxed
- * into it.
+ * Width/height ratio of the viewer's stage, for the scripted browser. The PC
+ * still decides the pixel budget; this only sets the shape.
  */
 export const pageAspect = (ratio) => ({ t: 'ar', v: Math.round(ratio * 1000) / 1000 });
 
-/** Wheel, in CSS-pixel-ish deltas the host scales to notches. */
+/** Wheel deltas in CSS pixels; the host scales them to notches. */
 export const wheel = (x, y, dx, dy) =>
   ({ t: 'w', x: clamp01(x), y: clamp01(y), dx: Math.round(dx), dy: Math.round(dy) });
 
-/** A single key. `key`/`code` come straight off the KeyboardEvent. */
+/** `key`/`code` come straight off the KeyboardEvent. */
 export const key = (action, event) => ({
   t: 'k',
   a: action,
@@ -81,64 +53,33 @@ export const key = (action, event) => ({
 });
 
 /**
- * "Let go of everything you think is held."
- *
- * A viewer can only send a key-up for a key it actually saw released, and
- * there are several ordinary ways it never sees that: the OS eats the release
- * (a Chromebook's Search key opens the launcher and the page never gets the
- * keyup), the browser claims the chord (Ctrl+W closes the tab), the window
- * loses focus mid-chord, or capture is dropped with Escape while a modifier
- * is down. Every one of those leaves a modifier latched *on the PC*, which is
- * how an innocent "w" later becomes Win+W and the Windows widgets panel opens
- * by itself. This is the reset, sent whenever the viewer stops being sure.
+ * Release every key the host thinks is held. The viewer misses key-ups in
+ * ordinary ways (the OS or browser eats them, focus is lost mid-chord), which
+ * would leave a modifier latched on the PC.
  */
 export const keysUp = () => ({ t: 'ku' });
 
-/**
- * Re-tune the encoder mid-session for a different kind of content, without
- * reconnecting. Not input — it changes how the picture is coded, not what the
- * PC does — so the host applies it even on a view-only session.
- */
+/** Re-tune the encoder for a content type. Not input, so allowed on view-only sessions. */
 export const streamMode = (value) => ({ t: 'sm', v: String(value) });
 
-/** A run of literal text — paste, or an IME commit. */
+/** Literal text: paste or an IME commit. */
 export const text = (value) => ({ t: 'x', v: String(value).slice(0, 4096) });
 
-/** Clipboard push from viewer to host. */
+/** Viewer → host clipboard. */
 export const clipboard = (value) => ({ t: 'c', v: String(value).slice(0, 100_000) });
 
-/**
- * Navigation commands for a 'scripted' session — the PC is driving a real
- * browser tab, and these are exactly the controls a URL bar and back/forward
- * buttons need. Sent over the same data channel as input, since it is
- * already the one live channel between the two peers.
- */
+/** Navigation commands for a scripted-browser session. */
 export const navGo = (url) => ({ t: 'n', a: 'go', url: String(url).slice(0, 2048) });
 export const navBack = () => ({ t: 'n', a: 'back' });
 export const navForward = () => ({ t: 'n', a: 'forward' });
 export const navReload = () => ({ t: 'n', a: 'reload' });
 
 /**
- * Host → client only: the real browser's navigation state, pushed whenever it
- * changes so the viewer's URL bar and back/forward buttons reflect reality —
- * a real page can navigate on its own from a click inside the video, not
- * just from the URL bar.
- */
-/**
- * Host → client only: what the capture is *actually* doing, sent after every
- * attempt to change it.
+ * Host → viewer: what the capture is actually doing after a change request,
+ * so the viewer's controls snap back when a change didn't take.
  *
- * The viewer used to send `fps`, `disp` and `sm` into the dark and assume they
- * landed. When one did not — the connector refusing because it cannot capture
- * silently, a display id it does not recognise, `getUserMedia` failing on the
- * new source — the only trace was a line in the connector's log, on the other
- * machine, which is no use to the person watching a dropdown do nothing. The
- * dropdowns are re-synced from this, so a change that did not take visibly
- * snaps back instead of lying about the state it is in.
- *
- * Like `navState`, this is deliberately absent from `isValidEvent`: that gate
- * guards the path from a viewer into the OS, and nothing a viewer sends should
- * ever be accepted as one of these.
+ * Host → viewer messages (cfg, q, ns) are deliberately absent from
+ * isValidEvent: nothing a viewer sends may be accepted as one.
  */
 export const configState = ({ sourceId, frameRate, streamMode, resolution, error } = {}) => ({
   t: 'cfg',
@@ -149,16 +90,7 @@ export const configState = ({ sourceId, frameRate, streamMode, resolution, error
   ...(error ? { err: String(error).slice(0, 200) } : {}),
 });
 
-/**
- * Host → client only: why the encoder is sending less than it was asked for
- * ('none', 'cpu', 'bandwidth', 'other'), sent whenever that changes.
- *
- * From the viewer's side a PC that cannot encode fast enough and a link that
- * cannot carry the bits look identical — the picture stutters — but they need
- * opposite fixes. The PC already knew which it was and wrote it to its own
- * log, on the other machine, where nobody watching the stutter would see it.
- * Like `cfg`, deliberately absent from `isValidEvent`.
- */
+/** Host → viewer: why the encoder is under target ('none', 'cpu', 'bandwidth', 'other'). */
 export const qualityState = ({ reason, fps, width, height }) => ({
   t: 'q',
   r: String(reason || 'none'),
@@ -166,6 +98,7 @@ export const qualityState = ({ reason, fps, width, height }) => ({
   ...(width ? { w: width, h: height } : {}),
 });
 
+/** Host → viewer: the scripted browser's navigation state. */
 export const navState = ({ url, title, canGoBack, canGoForward, loading }) =>
   ({ t: 'ns', url, title: String(title || '').slice(0, 200), canGoBack: !!canGoBack, canGoForward: !!canGoForward, loading: !!loading });
 
@@ -187,7 +120,7 @@ export function maskToNames(mask) {
   return out;
 }
 
-/** Rejects anything that is not a well-formed event before it reaches the OS. */
+/** Rejects malformed events before they reach the OS. */
 export function isValidEvent(event) {
   if (!event || typeof event !== 'object') return false;
   switch (event.t) {
@@ -215,8 +148,7 @@ export function isValidEvent(event) {
       return true;
     case 'sm':
       return typeof event.v === 'string' && event.v.length > 0 && event.v.length <= 24;
-    // The same ceilings text() and clipboard() apply on the way out: a
-    // hand-built message must not be able to make the PC type for minutes.
+    // Same limits as text() and clipboard().
     case 'x':
       return typeof event.v === 'string' && event.v.length <= 4096;
     case 'c':

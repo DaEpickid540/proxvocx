@@ -1,8 +1,7 @@
 /**
- * Firebase bootstrap shared by the root portal, the PC connector and the
- * client app. Nothing here needs Cloud Functions or a service account —
- * every participant is an ordinary Web SDK client and the Realtime Database
- * rules decide who may read or write what.
+ * Firebase bootstrap shared by the portal, the PC connector and the client.
+ * No Cloud Functions: every participant is a Web SDK client and the database
+ * rules decide access.
  */
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-app.js';
 import {
@@ -43,12 +42,7 @@ export {
   signInWithPopup, GoogleAuthProvider,
 };
 
-/**
- * The only sign-in method this app offers, anywhere. Forces Google's account
- * chooser every time instead of silently re-using whichever Google session
- * is already active in the browser, so "sign in" always means an actual,
- * visible prompt rather than an invisible pass-through.
- */
+/** Google sign-in, always showing the account chooser. */
 export function signInWithGoogle(auth) {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
@@ -95,11 +89,7 @@ export function clearStoredConfig() {
   localStorage.removeItem(STORAGE_KEY);
 }
 
-/**
- * Accepts either raw JSON or a pasted `const firebaseConfig = { … };` snippet
- * straight out of the Firebase console, which is what people actually have on
- * their clipboard.
- */
+/** Accepts raw JSON or a `const firebaseConfig = { … };` snippet pasted from the console. */
 export function parseConfigSnippet(text) {
   const trimmed = (text || '').trim();
   if (!trimmed) throw new Error('paste the firebaseConfig snippet from the Firebase console');
@@ -153,11 +143,8 @@ export function initFirebase() {
   const db = getDatabase(app);
   cached = { app, auth, db, config };
 
-  // Presence timestamps are written by one machine and read as "fresh?" by
-  // another — comparing raw Date.now() on both ends means two devices whose
-  // clocks merely disagree make an online PC look permanently offline. This
-  // keeps a running correction against Firebase's own clock so every
-  // participant's serverNow() agrees, regardless of local clock drift.
+  // Track the offset to Firebase's clock so presence checks don't depend on
+  // two devices' local clocks agreeing.
   onValue(ref(db, '.info/serverTimeOffset'), (snap) => {
     serverOffsetMs = Number(snap.val()) || 0;
   });
@@ -180,13 +167,9 @@ export async function usePersistentAuth(auth) {
 }
 
 /**
- * Resolves with the current user (or null) once Firebase has restored state.
- *
- * Prefers authStateReady(), which the SDK resolves only after the *initial*
- * persisted state has been read. The first onAuthStateChanged callback is not
- * quite the same guarantee, and taking it as one is how a signed-in PC could
- * decide it was signed out and sit at a prompt with a perfectly good session
- * still on disk.
+ * Resolves with the current user (or null) once Firebase has restored the
+ * persisted session. authStateReady() is stricter than the first
+ * onAuthStateChanged callback, which can fire before the session loads.
  */
 export async function waitForAuth(auth) {
   if (typeof auth.authStateReady === 'function') {

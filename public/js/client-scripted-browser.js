@@ -1,18 +1,8 @@
 /**
- * Browser mode, scripted: a real, JS-enabled browser tab running on the PC,
- * streamed here the same way PC Control streams a desktop. Structurally this
- * mirrors client-control.js closely — same session/offer/answer/ICE dance —
- * but is driven by a URL bar and back/forward buttons instead of a single
- * "connect" button, and the data channel carries navigation commands
- * alongside input: this viewer sends go/back/forward/reload, the host pushes
- * back the real browser's URL, title, and history state after every
- * navigation, since a real page can navigate on its own from a click inside
- * the video, not only from the URL bar.
- *
- * Keyboard capture follows plain DOM focus (`document.activeElement`) rather
- * than a custom click-to-capture flag: Browser mode's URL bar shares the
- * screen with the video, and focus already moves there naturally the moment
- * someone clicks it, so there is no separate state to keep in sync.
+ * Browser mode, scripted: a real browser tab on the PC, streamed like PC
+ * Control. The data channel also carries navigation: the viewer sends
+ * go/back/forward/reload and the host reports URL, title and history.
+ * Keyboard input is forwarded only while the video has focus.
  */
 import { ref, set, update } from './firebase.js';
 import { paths } from './paths.js';
@@ -22,10 +12,12 @@ import {
   navGo, navBack, navForward, navReload, pageAspect,
 } from './input-protocol.js';
 import { normaliseUrl } from './client-browser.js';
+import { browserChrome, hostOf } from './browser-chrome.js';
 
 export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, onStatus }) {
-  const { video, stage, overlay, overlayTitle, overlayMessage, urlInput, urlLock, loadBar,
+  const { video, stage, overlay, urlInput,
           backBtn, forwardBtn } = elements;
+  const { showOverlay, startLoading, finishLoading, setLock } = browserChrome(elements);
 
   let pc = null;
   /** Bumped by every connect and teardown, so a superseded attempt can tell. */
@@ -39,9 +31,7 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
   let detachIce = null;
   let screen = { width: 1280, height: 800 };
   let lastMoveSent = 0;
-  // The newest move that landed inside the send interval. Dropping it instead
-  // left the PC's cursor short of where the pointer came to rest, which in a
-  // browser means the hover you were aiming for never lights up.
+  // Latest move inside the send interval, sent in the next slot so it isn't lost.
   let pendingPoint = null;
   let moveTimer = null;
 
@@ -54,8 +44,6 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
     pendingPoint = null;
   }
   let navStateKnown = false;
-
-  /* ── navigation (the public surface client.js drives) ─────────── */
 
   async function go(rawUrl) {
     const machineId = getMachineId();
@@ -82,11 +70,8 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
   function forward() { if (channel?.readyState === 'open') send(navForward()); }
   function reload() { if (channel?.readyState === 'open') send(navReload()); }
 
-  /* ── connect ───────────────────────────────────────────────────── */
-
   async function connect(url) {
-    // A new address typed while the last one is still connecting replaces
-    // it — otherwise the first attempt's session and peer were orphaned.
+    // A new address replaces a connection still in progress.
     if (pc || connecting) await teardown();
     const mine = ++attempt;
     connecting = true;
@@ -170,8 +155,6 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
     onStatus?.({ text: data.loading ? `Loading ${hostOf(data.url)}…` : (data.title || data.url || 'Ready') });
   }
 
-  /* ── disconnect ────────────────────────────────────────────────── */
-
   async function teardownAndExplain(why) {
     const was = !!pc;
     await teardown();
@@ -199,18 +182,9 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
     stage.dataset.state = 'empty';
   }
 
-  /* ── keeping the page the shape of the stage ───────────────────── */
-
   /**
-   * The offscreen page is rendered at a fixed shape, so any stage that is not
-   * that shape shows the difference as black bars either side of the picture.
-   * Telling the host what ratio this stage actually is lets it spend the same
-   * pixel budget filling it instead.
-   *
-   * Sent on connect and on every resize that matters — entering fullscreen,
-   * rotating a phone, dragging a window. Re-rendering a live page is not free
-   * on the PC, hence the settle delay and the "worth it" threshold rather than
-   * a message per animation frame.
+   * Tells the host the stage's aspect ratio so it renders to fill it. Sent on
+   * connect and on significant resizes, debounced, since re-rendering is costly.
    */
   function sendStageShape() {
     const rect = stage.getBoundingClientRect();
@@ -237,8 +211,6 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
     shapeObserver = null;
     lastAspect = 0;
   }
-
-  /* ── sending input ─────────────────────────────────────────────── */
 
   const send = (event) => {
     if (!channel || channel.readyState !== 'open') return;
@@ -296,9 +268,7 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
       send(wheel(point.x, point.y, event.deltaX, event.deltaY));
     }, { passive: false });
 
-    // Only forward keystrokes while the video itself has focus — clicking the
-    // URL bar moves focus there naturally, which is all that is needed to
-    // stop hijacking what someone types into it.
+    // Only while the video has focus, so typing in the URL bar works.
     window.addEventListener('keydown', (event) => {
       if (document.activeElement !== video) return;
       event.preventDefault();
@@ -309,35 +279,6 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
       event.preventDefault();
       send(key('up', event));
     }, true);
-  }
-
-  /* ── overlay / loading chrome ─────────────────────────────────── */
-
-  function showOverlay(title, message) {
-    overlayTitle.textContent = title;
-    overlayMessage.textContent = message;
-    overlay.hidden = false;
-    stage.dataset.state = 'empty';
-  }
-
-  function startLoading() {
-    loadBar.style.opacity = '1';
-    loadBar.style.width = '18%';
-    requestAnimationFrame(() => { loadBar.style.width = '72%'; });
-  }
-
-  function finishLoading() {
-    loadBar.style.width = '100%';
-    setTimeout(() => { loadBar.style.opacity = '0'; loadBar.style.width = '0'; }, 260);
-  }
-
-  function setLock(url) {
-    try { urlLock.classList.toggle('secure', new URL(url).protocol === 'https:'); }
-    catch { urlLock.classList.remove('secure'); }
-  }
-
-  function hostOf(url) {
-    try { return new URL(url).host; } catch { return url || ''; }
   }
 
   bindInput();

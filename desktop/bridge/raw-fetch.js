@@ -1,24 +1,11 @@
 /**
- * The network half of the native Browser-mode engine.
+ * Network for the native Browser-mode engine. Unlike the safe engine, the PC
+ * acts as a plain network stack: redirects come back as 3xx (each hop is
+ * re-checked by the SSRF guard), request headers and cookies pass through,
+ * response headers come back whole, and bodies are bytes.
  *
- * The script-free engine asks the PC for a page and gets back something ready
- * to render: redirects already followed, only a handful of headers kept, no
- * cookies either way. The native engine (Scramjet, running in the viewer's
- * own browser) needs the opposite — the PC has to behave like a browser's
- * network stack and nothing more, so that the engine can do the rest itself:
- *
- *   - redirects come back as the 3xx they are, and the engine follows them
- *     (every hop is a new request, so every hop still meets the SSRF guard);
- *   - request headers pass through, cookies included — the engine keeps its
- *     own cookie jar and sends what a browser would, which is what makes a
- *     login work at all;
- *   - response headers come back whole, `set-cookie` as a list;
- *   - bodies are bytes both ways, not base64 strings with a 64 KB cap.
- *
- * What is *not* passed through is anything that describes this hop rather
- * than the request: hop-by-hop headers, `host`, `content-length` (recomputed),
- * and `accept-encoding` (the PC decompresses, so the body that goes back is
- * already plain and must not claim otherwise).
+ * Hop-specific headers are not passed: hop-by-hop headers, `host`,
+ * `content-length` (recomputed) and `accept-encoding` (the PC decompresses).
  */
 import { assertPublicHost, parseTargetUrl, UrlRejectedError } from './safe-url.js';
 import { FetchFailedError, readCappedBody } from './fetcher.js';
@@ -100,8 +87,7 @@ export async function rawFetch(request, config) {
     await response.body?.cancel().catch(() => {});
   } else {
     const read = await readCappedBody(response, config.maxResponseBytes);
-    // A copy of exactly the body: a view over the Buffer could share a pooled
-    // allocation, and IPC serialises the whole backing store.
+    // Copy, since a Buffer view may share a pooled allocation that IPC would serialise whole.
     bytes = new Uint8Array(read.buffer);
     truncated = read.truncated;
   }

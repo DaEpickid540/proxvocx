@@ -1,13 +1,8 @@
 /**
- * Browser mode's fast lane, client side — see pc-fetch.js for the why.
- *
- * `createBrowserTransport()` is what the mini browser calls instead of
- * `proxyRequest()` directly. It sends each request down a direct WebRTC data
- * channel to the PC when one is open, and through the database queue when it
- * is not — while the channel is still connecting, or when it cannot connect
- * at all. A request that was on the channel when it dropped is retried on the
- * database lane rather than failed, so the switch is never visible as an
- * error, only as a page that loads faster.
+ * Browser mode's fast lane, client side (see pc-fetch.js). Sends requests
+ * over the direct data channel when it's open and the database queue
+ * otherwise. Requests in flight when the channel drops are retried on the
+ * database lane.
  */
 import { paths } from './paths.js';
 import { ref, set, update, onValue } from './firebase.js';
@@ -23,8 +18,7 @@ const DEFAULT_TIMEOUT_MS = 45_000;
 const RAW_TIMEOUT_MS = 120_000;
 const BUFFER_HIGH = 4 * 1024 * 1024;
 const BUFFER_LOW = 1 * 1024 * 1024;
-/** Backoff between attempts on a PC whose channel will not open — an older
- *  connector, rules not yet deployed, or a network that needs TURN. */
+/** Backoff before retrying a PC whose channel won't open (old connector, rules, or needs TURN). */
 const RETRY_MIN_MS = 60_000;
 const RETRY_MAX_MS = 10 * 60_000;
 
@@ -75,16 +69,14 @@ function createFetchTunnel({ db, uid }) {
 
     try {
       const created = await createSession(db, target, uid, 'fetch', {}, { warnOnLeave: false });
-      // Superseded while the row was being written: nothing else knows about
-      // this row, so it has to be released here or it outlives the attempt.
+      // Superseded while writing the row; release it here.
       if (stale()) {
         closeSession(db, target, created);
         return;
       }
       sessionId = created;
 
-      // A PC that refuses (browser traffic switched off) says so on the
-      // session row — no point waiting out the timeout for an offer.
+      // Stop early if the PC refuses the session.
       stopWatch = onValue(ref(db, paths.session(target, sessionId)), (snap) => {
         const value = snap.val();
         if (!stale() && status === 'connecting' && (!value || value.state === 'refused')) fail();
@@ -124,9 +116,7 @@ function createFetchTunnel({ db, uid }) {
       await set(ref(db, paths.sessionAnswer(target, sessionId)), { type: answer.type, sdp: answer.sdp });
       await update(ref(db, paths.session(target, sessionId)), { state: 'answered' });
     } catch {
-      // Permission denied (rules predating 'fetch' sessions), no offer in
-      // time (a connector predating them), or anything else: the database
-      // lane still works, so this is a fallback, not an error.
+      // Any failure just means falling back to the database lane.
       if (!stale()) fail();
     }
   }
@@ -267,10 +257,8 @@ function createFetchTunnel({ db, uid }) {
   }
 
   /**
-   * A request exactly as a browser would send it, for the native engine:
-   * headers (cookies included) passed through, redirects not followed, and
-   * the body as bytes. Resolves with `{ status, statusText, headers, body }`,
-   * `body` an ArrayBuffer.
+   * A raw request for the native engine: headers passed through, no redirect
+   * following, body as bytes. Resolves with `{ status, statusText, headers, body }`.
    */
   async function rawRequest({ url, method = 'GET', headers = {}, body = null }, { signal, timeoutMs = RAW_TIMEOUT_MS } = {}) {
     if (status !== 'open' || channel?.readyState !== 'open') throw new TunnelDown();
@@ -336,11 +324,7 @@ function createFetchTunnel({ db, uid }) {
     };
   }
 
-  /**
-   * Resolves true once the lane to `target` is open, false if it cannot be
-   * opened within `ms`. Retries straight away rather than honouring the
-   * backoff: this is someone waiting on it now.
-   */
+  /** True once the lane to `target` opens, false after `ms`. Ignores the retry backoff. */
   function waitOpen(target, ms = CONNECT_TIMEOUT_MS + 3000) {
     if (status === 'open' && machineId === target) return Promise.resolve(true);
     if (!(machineId === target && status === 'connecting')) connect(target);
@@ -414,11 +398,7 @@ function createFetchTunnel({ db, uid }) {
   };
 }
 
-/**
- * The mini browser's network: the fast lane when it is up, the database lane
- * otherwise. `request(machineId, spec, options)` has the same shape and the
- * same response object as `proxyRequest()`.
- */
+/** The safe engine's network: same interface as `proxyRequest()`, fast lane when available. */
 export function createBrowserTransport({ db, uid }) {
   const tunnel = createFetchTunnel({ db, uid });
 
@@ -440,11 +420,7 @@ export function createBrowserTransport({ db, uid }) {
     isFast: (machineId) => tunnel.isOpen(machineId),
     /** Starts connecting ahead of the first page, so that page is fast too. */
     warm: (machineId) => tunnel.ensure(machineId),
-    /**
-     * The native engine's network. It has no database fallback — it needs
-     * bytes, cookies and sockets the queue cannot carry — so it waits for the
-     * lane instead, and reports whether this PC supports it at all.
-     */
+    /** The native engine's network. No database fallback (it needs bytes, cookies and sockets), so it waits for the lane. */
     native: {
       async ready(machineId) {
         if (!(await tunnel.waitOpen(machineId))) return { ok: false, reason: 'unreachable' };

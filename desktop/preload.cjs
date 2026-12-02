@@ -1,10 +1,7 @@
 /**
- * The only thing the connector page can see of Electron.
- *
- * Nothing here takes a function or a path from the page — every call is a
- * fixed-shape message to a named handler in main. `window.proxvocx` existing
- * at all is what tells the page it is running inside the desktop app, which
- * is how one codebase serves both the hosted site and this window.
+ * The connector page's only access to Electron: fixed-shape IPC calls to
+ * named handlers. `window.proxvocx` existing is how the page knows it runs in
+ * the desktop app.
  */
 const { contextBridge, ipcRenderer } = require('electron');
 const { version } = require('../package.json');
@@ -19,11 +16,7 @@ contextBridge.exposeInMainWorld('proxvocx', {
   /** Cross-origin HTTP, SSRF-guarded, performed in the main process. */
   fetch: (request) => ipcRenderer.invoke('proxvocx:fetch', request),
 
-  /**
-   * The native Browser-mode engine's network: a request exactly as a browser
-   * would send it (cookies, all headers, binary body, no redirect following),
-   * and WebSockets opened from the PC with events streamed back.
-   */
+  /** Native-engine network: raw requests and PC-side WebSockets. */
   rawFetch: (request) => ipcRenderer.invoke('proxvocx:rawFetch', request),
   wsOpen: (request) => ipcRenderer.invoke('proxvocx:wsOpen', request),
   wsSend: (id, data) => ipcRenderer.send('proxvocx:wsSend', { id, data }),
@@ -51,12 +44,7 @@ contextBridge.exposeInMainWorld('proxvocx', {
   /** Tells main which display input events should land on. */
   setActiveDisplay: (displayId) => ipcRenderer.send('proxvocx:activeDisplay', displayId),
 
-  /**
-   * A real, scripted browser tab running on the PC for one 'scripted'
-   * session — Browser mode with JavaScript turned on. Frames and navigation
-   * state arrive as events rather than return values, since they change
-   * continuously for as long as the session is open.
-   */
+  /** A scripted browser tab on the PC. Frames and navigation state arrive as events. */
   scriptedOpen: (opts) => ipcRenderer.invoke('proxvocx:scriptedOpen', opts),
   scriptedResize: (sessionId, width, height) =>
     ipcRenderer.send('proxvocx:scriptedResize', { sessionId, width, height }),

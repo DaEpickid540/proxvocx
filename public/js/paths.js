@@ -1,6 +1,5 @@
 /**
- * The single source of truth for the Realtime Database layout. Both sides of
- * every conversation import from here so a path can never drift.
+ * Realtime Database layout. Both sides import paths from here.
  *
  *   machines/{machineId}
  *     meta        { name, platform, appVersion, createdAt }
@@ -50,17 +49,12 @@ export const PAIRING_TTL_MS = 5 * 60 * 1000;
 export const HEARTBEAT_MS = 20 * 1000;
 export const PRESENCE_STALE_MS = 60 * 1000;
 
-/**
- * Crockford-ish alphabet: no I, L, O, U, 0 or 1, so a code read off a screen
- * and typed on a phone cannot be misread. 30^8 ≈ 6.6e11 combinations, which
- * with a five minute TTL and single use makes guessing hopeless.
- */
+/** No I, L, O, U, 0 or 1, so codes can't be misread. 30^8 combinations, single use, 5-minute TTL. */
 const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTVWXYZ';
 export const CODE_LENGTH = 8;
 
 export function generatePairingCode() {
-  // Rejection sampling: 256 is not a multiple of 30, so bytes at or above the
-  // largest whole multiple would bias the low end of the alphabet.
+  // Rejection sampling avoids modulo bias (256 isn't a multiple of 30).
   const limit = Math.floor(256 / CODE_ALPHABET.length) * CODE_ALPHABET.length;
   let out = '';
   while (out.length < CODE_LENGTH) {
@@ -75,10 +69,7 @@ export function generatePairingCode() {
   return out;
 }
 
-/**
- * Uppercases, drops separators, folds the look-alikes people type, then throws
- * away anything still outside the alphabet.
- */
+/** Uppercases, drops separators, folds look-alike characters, and removes anything outside the alphabet. */
 export function normalisePairingCode(input) {
   return (input || '')
     .toUpperCase()

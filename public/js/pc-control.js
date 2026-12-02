@@ -1,9 +1,6 @@
 /**
- * The PC Control half of the connector.
- *
- * Waits for a client to drop a session under `machines/{id}/sessions`, checks
- * it really is the paired owner, then offers its screen over WebRTC. Input
- * arrives back on a data channel and is replayed on the real desktop through
+ * PC Control on the connector: waits for the paired owner to create a
+ * session, offers the screen over WebRTC, and replays incoming input through
  * the native host.
  */
 import { ref, set, update, remove, onValue, onChildAdded, onChildRemoved, get } from './firebase.js';
@@ -16,11 +13,7 @@ import {
   CODEC_ORDERS, STREAM_MODES, bitrateFor, tuneSender, preferCodecs, applyBitrateHints, downscaleFor,
 } from './video-tuning.js';
 
-/**
- * A session that never gets as far as a connected peer — the viewer stalled
- * mid-handshake but kept its tab (and so its onDisconnect) alive — would
- * otherwise hold a screen capture and an encoder open for nobody, forever.
- */
+/** Ends sessions that never connect, so a stalled viewer can't hold the capture open. */
 const CONNECT_TIMEOUT_MS = 90_000;
 
 export function startControlHost({ db, machineId, bridge, log, onStat, getSettings, onSessionChange }) {
@@ -58,8 +51,7 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
   }, (err) => log?.(`session listener failed: ${err.message}`, 'error'));
 
   const stopRemoved = onChildRemoved(sessionsRef, (snapshot) => {
-    // Removed while accept() was still awaiting: it has nothing in `active`
-    // yet for teardown() to find, so leave it a note to stop instead.
+    // Removed while accept() was still running; flag it so accept() stops.
     if (pending.has(snapshot.key)) cancelled.add(snapshot.key);
     teardown(snapshot.key, 'the client disconnected');
   });
@@ -85,10 +77,7 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
     log?.(`incoming control session ${sessionId.slice(0, 6)}`, 'good');
 
     const frameRate = settings.frameRate ?? 60;
-    // Matches DEFAULT_SETTINGS in pc.js. 'text' was the wrong thing to fall
-    // back to: it never reduces resolution, so congestion is paid for entirely
-    // in frame rate and the picture moves in lurches — the opposite of what a
-    // caller who supplied no preference at all is likely to want.
+    // Matches DEFAULT_SETTINGS in pc.js.
     const streamMode = settings.streamMode ?? 'balanced';
     const stream = await bridge.captureScreen({
       sourceId: settings.screenSourceId || null,
@@ -96,8 +85,7 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
       frameRate,
     });
 
-    // Silent multi-display capture (desktop app only) — lets the client swap
-    // which monitor it's watching without walking over to this machine.
+    // Silent multi-display capture (desktop app only), so the viewer can switch monitors.
     const sources = bridge.capabilities.captureSilent
       ? await bridge.listScreenSources().catch(() => [])
       : [];
@@ -111,19 +99,14 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
     const pc = new RTCPeerConnection({ iceServers: iceServers(settings.turn) });
     for (const track of stream.getTracks()) pc.addTrack(track, stream);
 
-    // Codec order has to be settled before the offer is built — it *is* the
-    // order of the m-line the viewer answers against.
+    // Codec order must be set before the offer is created.
     const videoTransceiver = pc.getTransceivers().find((t) => t.sender?.track?.kind === 'video');
     preferCodecs(videoTransceiver, CODEC_ORDERS[settings.codec] || CODEC_ORDERS.auto);
 
-    // The host opens the channel: it makes the offer, so this saves a
-    // renegotiation round trip.
+    // The offerer opens the channel, saving a renegotiation.
     const channel = pc.createDataChannel(INPUT_CHANNEL, { ordered: true });
     channel.addEventListener('message', (event) => onInputMessage(sessionId, event.data, false));
-    // Cursor moves only — unordered and never retransmitted, so one lost
-    // packet cannot hold every later position hostage. See FAST_INPUT_CHANNEL.
-    // A viewer that predates it simply never opens it and keeps sending moves
-    // on the reliable channel, which still works.
+    // Cursor moves only (see FAST_INPUT_CHANNEL). Older viewers just don't open it.
     const fastChannel = pc.createDataChannel(FAST_INPUT_CHANNEL, { ordered: false, maxRetransmits: 0 });
     fastChannel.addEventListener('message', (event) => onInputMessage(sessionId, event.data, true));
 
@@ -144,16 +127,14 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
       clientUid: session.clientUid,
       startedAt: Date.now(),
       screen: trackGeometry(stream),
-      // Live capture settings for this session, so recapture() can change one
-      // without losing the other.
+      // Per-session capture settings, so recapture() can change one without resetting the other.
       sourceId: settings.screenSourceId || sources[0]?.id || null,
       frameRate,
       maxHeight: settings.maxHeight ?? 1080,
       streamMode,
       // The height the viewer asked to receive; 0 means "whatever is captured".
       resolution: 0,
-      // Highest pointer sequence number applied so far, so a move that arrives
-      // late over the unordered channel cannot drag the cursor backwards.
+      // Highest pointer seq applied, so late moves on the unordered channel are dropped.
       pointerSeq: -1,
     };
     active.set(sessionId, entry);
@@ -182,10 +163,7 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
         input: bridge.capabilities.input && settings.allowInput !== false,
       },
       sources: sources.map((s) => ({ id: s.id, name: s.name })),
-      // So the viewer's controls open showing what is actually being captured
-      // rather than their own guess. A dropdown that opens on the wrong entry
-      // is worse than no dropdown: the setting you want is already selected,
-      // so choosing it fires no change event and nothing happens.
+      // So the viewer's controls open on the real settings.
       activeSourceId: entry.sourceId,
       streamMode,
       frameRate,
@@ -197,10 +175,7 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
       const answer = snap.val();
       if (!answer?.sdp || pc.signalingState === 'stable') return;
       stopAnswer();
-      // The encoder reads its bitrate hints out of the remote description, so
-      // the answer is the only place they can be written. A rewrite that some
-      // future browser dislikes must not cost the session the picture
-      // entirely, hence the retry on the untouched SDP.
+      // Bitrate hints go in the remote description. Retry with the plain SDP if the rewrite is rejected.
       const hinted = applyBitrateHints(answer.sdp, { maxBitrate: entry.maxBitrate });
       try {
         await pc.setRemoteDescription(new RTCSessionDescription({ type: answer.type, sdp: hinted }));
@@ -218,19 +193,13 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
   }
 
   /**
-   * Sizes the bitrate ceiling to the picture actually being captured, then
-   * pushes it — along with the content hint and the degradation preference —
-   * onto the live sender.
-   *
-   * Called once the offer is in place, and again after every `recapture()`:
-   * `replaceTrack()` carries the sender's parameters across, but the content
-   * hint is a property of the track that was just swapped away, and the
-   * ceiling itself depends on the resolution and frame rate that just changed.
+   * Sets the bitrate ceiling for the current resolution and frame rate, plus
+   * the content hint and degradation preference. Re-run after every
+   * recapture(), since the hint belongs to the replaced track.
    */
   async function applyVideoTuning(entry) {
     const scaleDownBy = downscaleFor(entry.screen.height, entry.resolution);
-    // Sized to what is actually encoded — a 720p picture of a 1080p capture
-    // needs well under half the bits.
+    // Sized to the encoded resolution, not the capture.
     entry.maxBitrate = bitrateFor({
       width: entry.screen.width / scaleDownBy,
       height: entry.screen.height / scaleDownBy,
@@ -251,15 +220,8 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
   }
 
   /**
-   * Logs why the encoder is sending fewer frames than it was asked for.
-   *
-   * The viewer only sees the result: the picture stutters. From that side a
-   * CPU that cannot keep up and a link that cannot carry the bits look the
-   * same, and they need opposite fixes. The first needs a lighter codec or a
-   * lower resolution; the second needs a lower bitrate or a wired connection.
-   * The sender's own stats say which one it is, so they go to the log. Only
-   * a change in the limitation is logged, not every tick, so a session that
-   * stays limited produces one line rather than a flood.
+   * Reports why the encoder is under target (CPU vs bandwidth need different
+   * fixes). Only changes are logged.
    */
   function watchSendQuality(entry) {
     let lastReason = 'none';
@@ -294,14 +256,7 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
     }, 3000);
   }
 
-  /**
-   * Tells the viewer what the capture settled on — after every change, and
-   * whether or not it worked.
-   *
-   * Without this the viewer's dropdowns are write-only: they show what was
-   * asked for rather than what happened, so a refusal is indistinguishable
-   * from success and the only record is a log line on this machine.
-   */
+  /** Tells the viewer what the capture settled on after every change, successful or not. */
   function reportConfig(entry, error = null) {
     sendToViewer(entry, configState({
       sourceId: entry.sourceId,
@@ -321,8 +276,6 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
     }
   }
 
-  /* ── input replay ──────────────────────────────────────────── */
-
   async function onInputMessage(sessionId, raw, fromFastChannel) {
     const entry = active.get(sessionId);
     if (!entry) return;
@@ -335,21 +288,16 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
     }
     if (!isValidEvent(event)) return;
 
-    // The fast channel is for cursor moves and nothing else — anything that
-    // must not be lost has no business arriving on a channel that may lose it.
+    // The fast channel may only carry moves.
     if (fromFastChannel && !(event.t === 'p' && event.a === 'move')) return;
     if (event.t === 'p' && Number.isFinite(event.s)) {
-      // A move that was overtaken in flight is stale: something newer has
-      // already put the cursor somewhere else. Presses and releases are
-      // always applied (they carry their own position), but still advance the
-      // sequence so an older move cannot land on top of them mid-drag.
+      // Drop stale moves. Presses still advance the sequence so an older move
+      // can't land after them.
       if (event.a === 'move' && event.s <= entry.pointerSeq) return;
       entry.pointerSeq = Math.max(entry.pointerSeq, event.s);
     }
 
-    // These three reconfigure how the picture is captured and coded rather
-    // than the OS input state, so they run regardless of the allowInput
-    // setting — they are not input.
+    // Capture settings, not input, so allowed even when input is off.
     if (event.t === 'fps') return recapture(sessionId, entry, { frameRate: event.v });
     if (event.t === 'disp') return recapture(sessionId, entry, { sourceId: event.id });
     if (event.t === 'res') {
@@ -381,34 +329,20 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
   }
 
   /**
-   * Re-opens the capture with new settings and swaps the outgoing track, which
-   * is how BOTH the frame-rate and the display change mid-session.
-   *
-   * Frame rate does not go through track.applyConstraints(): an Electron
-   * desktopCapturer track is created through the legacy `mandatory` constraint
-   * path, and re-applying constraints on one is silently ignored, so the
-   * request looked accepted while nothing changed. Capturing afresh at the
-   * requested rate and calling replaceTrack() actually takes effect, and costs
-   * no renegotiation because the sender and its transceiver stay put.
-   *
-   * The chosen source and rate are remembered per session so that changing one
-   * does not quietly reset the other back to the connector's defaults.
+   * Re-captures with new settings and swaps the track, for both frame rate and
+   * display changes. applyConstraints() is silently ignored on Electron
+   * desktopCapturer tracks, so a fresh capture is the only way. No
+   * renegotiation is needed.
    */
   async function recapture(sessionId, entry, { sourceId, frameRate }) {
-    // A browser tab can only capture via getDisplayMedia, which raises the
-    // system picker every time — re-capturing there would put a dialog in
-    // front of the user on every dropdown change, so leave it alone.
+    // A browser connector would show the system picker on every change.
     if (!bridge.capabilities.captureSilent) {
       const why = 'the PC is running in a browser tab, which cannot change the capture without a picker';
       log?.(`changing the display or frame rate needs the desktop app`, 'warn');
       reportConfig(entry, why);
       return;
     }
-    // Kept so a failure can put them back. Applying the request up front is
-    // what lets the two settings be changed independently, but it also means
-    // a throw leaves the entry claiming settings that were never achieved —
-    // and `reportConfig` would then dutifully tell the viewer its broken
-    // change had worked.
+    // Kept so a failure can restore them before reporting back.
     const previousSourceId = entry.sourceId;
     const previousFrameRate = entry.frameRate;
     if (sourceId !== undefined) entry.sourceId = sourceId;
@@ -431,8 +365,7 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
       for (const track of newStream.getTracks()) {
         track.addEventListener('ended', () => teardown(sessionId, 'screen sharing stopped'));
       }
-      // Only after the swap has succeeded, or a failure mid-way would leave
-      // the session with its old track already stopped and nothing sending.
+      // Stop the old tracks only once the swap succeeded.
       for (const track of previous.getTracks()) track.stop();
 
       log?.(sourceId !== undefined
@@ -441,26 +374,19 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
       reportConfig(entry);
     } catch (err) {
       log?.(`could not reconfigure the capture: ${err.message}`, 'warn');
-      // The old capture is still the live one, so the old settings are still
-      // the true ones. Restore them before telling the viewer, or its dropdown
-      // snaps back to the very value that just failed.
+      // The old capture is still live, so restore its settings.
       entry.sourceId = previousSourceId;
       entry.frameRate = previousFrameRate;
       reportConfig(entry, err.message);
     }
   }
 
-  /* ── teardown ──────────────────────────────────────────────── */
-
   function teardown(sessionId, why) {
     const entry = active.get(sessionId);
     if (!entry) return;
     active.delete(sessionId);
 
-    // A session that drops while a key is held leaves that key held on the
-    // real desktop, with nobody left to send the release — the viewer is
-    // already gone. Everything typed at the PC afterwards then arrives as a
-    // chord, which is a genuinely alarming thing to walk back to.
+    // Release any held keys; the viewer is gone and can't.
     bridge.injectInput({ t: 'ku' }).catch(() => { /* no native input backend */ });
 
     clearInterval(entry.statsTimer);

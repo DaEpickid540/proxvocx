@@ -1,16 +1,12 @@
 /**
- * proxvocx desktop shell.
- *
- * There is deliberately no UI in this process. The window loads the very same
- * PC connector page that Firebase Hosting serves, and everything visible is
- * that page. Main's whole job is to supply the three things a web page cannot
- * do for itself:
+ * proxvocx desktop shell. The window just loads the PC connector page; main
+ * supplies what a web page can't do itself:
  *
  *   1. fetch other origins without CORS   (the proxy)
  *   2. capture a display without a picker (the screen stream)
  *   3. synthesise mouse and keyboard      (remote control)
  *
- * plus the usual desktop furniture: a tray icon, run-at-login, single instance.
+ * plus a tray icon, run-at-login and single-instance handling.
  */
 import { app, BrowserWindow, ipcMain, desktopCapturer, screen, Tray, Menu, nativeImage, shell, dialog, session } from 'electron';
 import path from 'node:path';
@@ -33,13 +29,7 @@ import {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = packagedPublicDir();
 
-/**
- * The user agent proxied requests go out with: an ordinary desktop Chrome,
- * matching the Chromium this app actually ships. The old self-describing
- * "compatible; proxvocx" string read as a bot, and plenty of sites answer a
- * bot with a stripped-down page, a challenge, or nothing at all — a large
- * part of why pages looked worse here than through other proxies.
- */
+/** Proxied requests use a plain desktop Chrome UA; many sites degrade pages for bot-like UAs. */
 function browserUserAgent() {
   const major = String(process.versions.chrome || '126').split('.')[0];
   const platform = process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7'
@@ -60,13 +50,7 @@ const FAST_LANE_MAX_BYTES = 16 * 1024 * 1024;
 /** webContents ids that have opened a relayed WebSocket, for cleanup. */
 const wsOwners = new Set();
 
-/**
- * Nothing launches this app from a terminal — it is started by the installer,
- * by Windows at login, or from the Start menu, and console output goes
- * nowhere in all three cases. A rolling file in userData is the only way to
- * find out afterwards why a start that produced no window also produced no
- * error.
- */
+/** Rolling log in userData; the app is never started from a terminal. */
 const logPath = () => path.join(app.getPath('userData'), 'connector.log');
 
 function toFile(level, args) {
@@ -87,20 +71,12 @@ const log = {
   error: (...args) => { console.error('[proxvocx]', ...args); toFile('error', args); },
 };
 
-// A renderer that throws on boot is exactly the failure that leaves the tray
-// icon sitting there with nothing behind it, so it has to reach the log too.
 process.on('uncaughtException', (err) => log.error('uncaught:', err?.stack || err));
 process.on('unhandledRejection', (err) => log.error('unhandled rejection:', err?.stack || err));
 
 /**
- * The connector spends most of its life hidden in the tray, and Chromium
- * treats a hidden or covered window as one nobody is watching: it lowers the
- * renderer's priority and slows its timers. `backgroundThrottling: false` on
- * the window only covers the timers. The screen share's capture and encoder
- * run in that same renderer, so a demoted renderer shows up on the viewer as
- * frames that arrive late and in bursts. These switches keep it at full speed
- * whether the window is visible or not. They only take effect when set before
- * `ready`.
+ * Keep the renderer at full priority while hidden in the tray, since screen
+ * capture and encoding run there. Must be set before `ready`.
  */
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
@@ -113,13 +89,7 @@ let quitting = false;
 /** Bounds of the display currently being shared, in real desktop pixels. */
 let activeDisplayBounds = null;
 
-/**
- * Google's OAuth consent screen hard-refuses any user agent that contains an
- * "Electron/" token ("disallowed_useragent") — it does not matter how recent
- * the underlying Chromium is. Sign-in is the one Google-only auth method this
- * app has, so this is not optional: strip the token everywhere Chromium would
- * otherwise send it, both for the main window and the OAuth popup it opens.
- */
+/** Google OAuth rejects user agents containing "Electron/", so strip it. */
 const CHROME_LIKE_USER_AGENT = process.versions.chrome
   ? `Mozilla/5.0 (${process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64' : process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'X11; Linux x86_64'}) ` +
     `AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome} Safari/537.36`
@@ -134,8 +104,6 @@ function isAuthPopupUrl(url) {
     return false;
   }
 }
-
-/* ── persistent store ────────────────────────────────────────── */
 
 const storePath = () => path.join(app.getPath('userData'), 'connector.json');
 
@@ -158,16 +126,13 @@ function saveStore(value) {
 
 async function writeStore(value) {
   await fs.mkdir(path.dirname(storePath()), { recursive: true });
-  // Written aside and renamed into place: a crash or power cut mid-write
-  // would otherwise leave a truncated file, which loadStore() reads as empty
-  // — losing the machine id, i.e. turning this PC into a new, unpaired one.
+  // Write to a temp file and rename, so a crash can't truncate the store and lose the machine id.
   const temp = `${storePath()}.tmp`;
   await fs.writeFile(temp, JSON.stringify(value, null, 2), 'utf8');
   try {
     await fs.rename(temp, storePath());
   } catch {
-    // Windows can refuse the replace while something (an indexer, antivirus)
-    // holds the old file open; a direct write is still better than none.
+    // Windows can block the rename (indexer, antivirus); fall back to a direct write.
     await fs.writeFile(storePath(), JSON.stringify(value, null, 2), 'utf8');
     await fs.unlink(temp).catch(() => {});
   }
@@ -175,17 +140,9 @@ async function writeStore(value) {
 }
 
 /**
- * On the first start after the installer has replaced a running copy of the
- * app, Firebase's stored session comes back empty and the connector waits at
- * a Google prompt — on a machine nobody is sitting at, which is the whole
- * point of a background connector, that means it silently never comes back
- * online after an update. Reloading the page does not help; the session only
- * reappears in a freshly started process, so start one.
- *
- * Only for a PC that was already set up (it has a machineId): a genuinely
- * new install has no session to lose and should just ask. The timestamp is
- * persisted so a PC that really is signed out relaunches once and then leaves
- * the prompt up instead of restarting forever.
+ * After an in-place update the stored Firebase session can come back empty
+ * until a fresh process starts, leaving an unattended PC stuck at sign-in.
+ * For an already-paired PC, relaunch once (the timestamp stops a loop).
  */
 async function recoverStalledSignIn() {
   try {
@@ -207,8 +164,6 @@ async function recoverStalledSignIn() {
   }
 }
 
-/* ── window ──────────────────────────────────────────────────── */
-
 async function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1040,
@@ -225,17 +180,12 @@ async function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
-      // This window IS the connector: its timers are the presence heartbeat
-      // and its WebRTC peer connections are the sessions. Chromium throttles
-      // both to a crawl in a hidden or minimised window, which for an app
-      // whose whole job is to sit in the tray and stay reachable means going
-      // silently offline the moment you close it to the tray.
+      // The heartbeat and WebRTC sessions run here and must not be throttled in the tray.
       backgroundThrottling: false,
     },
   });
 
-  // Either the hosted site (so the PC tracks whatever you deploy) or the copy
-  // packaged with the app, served over localhost.
+  // The hosted site, or the packaged copy served on localhost.
   const target = process.env.PROXVOCX_SITE_URL
     ? new URL('pc/', process.env.PROXVOCX_SITE_URL).toString()
     : `${staticServer.origin}/pc/`;
@@ -243,10 +193,7 @@ async function createWindow() {
 
   if (CHROME_LIKE_USER_AGENT) mainWindow.webContents.setUserAgent(CHROME_LIKE_USER_AGENT);
 
-  // Registered before the load, not after: 'ready-to-show' usually fires while
-  // loadURL() is still awaiting, so attaching afterwards loses the race and a
-  // window created with `show: false` then stays invisible forever — the
-  // connector running with no way to reach its own UI.
+  // Attach before loadURL: ready-to-show often fires before it resolves.
   mainWindow.once('ready-to-show', () => mainWindow.show());
 
   mainWindow.webContents.on('render-process-gone', (_e, d) =>
@@ -257,9 +204,7 @@ async function createWindow() {
     if (level >= 2) log.warn('renderer:', message);
   });
 
-  // Records where boot actually got to. A connector that registers and
-  // heartbeats reaches 'paired'/'pairing'; anything else stalled, and this is
-  // the only trace of it on a launch that had no console attached.
+  // Log how far boot got.
   mainWindow.webContents.on('did-finish-load', () => {
     setTimeout(async () => {
       let parsed;
@@ -289,9 +234,8 @@ async function createWindow() {
   // Belt and braces, in case the event fired before the listener attached.
   if (!mainWindow.isVisible()) mainWindow.show();
 
-  // Google's sign-in popup has to open as a real Electron window sharing this
-  // one's session, or the OAuth callback can never post its result back to
-  // the page that opened it. Everything else opens in the real browser instead.
+  // Google sign-in must open as an Electron window sharing this session so the
+  // OAuth result can post back. Everything else goes to the system browser.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isAuthPopupUrl(url)) {
       return {
@@ -304,8 +248,7 @@ async function createWindow() {
         },
       };
     }
-    // Only web links go to the real browser — never file:, ms-*: or other
-    // protocol handlers, which would let page content launch local programs.
+    // http(s) only, so page content can't launch protocol handlers.
     if (/^https?:\/\//i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
@@ -314,8 +257,7 @@ async function createWindow() {
     if (CHROME_LIKE_USER_AGENT) popup.webContents.setUserAgent(CHROME_LIKE_USER_AGENT);
   });
 
-  // Closing the window keeps the connector running in the tray — the whole
-  // point is that the PC stays reachable.
+  // Closing hides to the tray; the connector keeps running.
   mainWindow.on('close', (event) => {
     if (quitting) return;
     event.preventDefault();
@@ -340,14 +282,9 @@ function createTray() {
   });
 }
 
-/* ── IPC: the bridge the page talks to ───────────────────────── */
-
 /**
- * The bridge drives this desktop's mouse and keyboard and fetches on its
- * network, so only the connector page itself may use it. The preload can also
- * be inherited by the Google sign-in popup (which can redirect anywhere, and the
- * allow-list admits any *.firebaseapp.com project), and the window could in
- * principle be navigated elsewhere — neither of those may reach a handler.
+ * The bridge controls input and fetches on this network, so only the connector
+ * page's origin may call it (not the OAuth popup, which inherits the preload).
  */
 let connectorOrigin = null;
 
@@ -386,9 +323,7 @@ function registerIpc() {
   });
 
   handle('proxvocx:fetch', async (_event, request) => {
-    // The database lane keeps the configured cap — its responses are written
-    // into Firebase whole. The direct fast lane (pc-fetch.js) asks for more,
-    // up to a hard ceiling, since its bytes never touch the database.
+    // The database lane keeps the configured cap; the direct lane may ask for more, up to a ceiling.
     const asked = Number(request?.maxBytes);
     const config = Number.isFinite(asked) && asked > FETCH_CONFIG.maxResponseBytes
       ? { ...FETCH_CONFIG, maxResponseBytes: Math.min(asked, FAST_LANE_MAX_BYTES) }
@@ -396,8 +331,7 @@ function registerIpc() {
     try {
       return await fetchThroughProxy(request, config, log);
     } catch (err) {
-      // Re-thrown across IPC as a plain message, so tag the code onto it for
-      // the page to classify.
+      // Errors cross IPC as plain messages, so tag the code on.
       const code = err instanceof UrlRejectedError ? 'ERR_URL_REJECTED'
         : err instanceof FetchFailedError ? err.code
         : 'ERR_FETCH_FAILED';
@@ -406,8 +340,6 @@ function registerIpc() {
       throw wrapped;
     }
   });
-
-  /* ── native Browser-mode engine: a browser's network stack, on the PC ── */
 
   handle('proxvocx:rawFetch', async (_event, request) => {
     try {
@@ -487,8 +419,6 @@ function registerIpc() {
     activeDisplayBounds = display?.bounds || null;
   });
 
-  /* ── scripted browser: a real, JS-enabled tab for one 'scripted' session ── */
-
   handle('proxvocx:scriptedOpen', (event, { sessionId, url, width, height, frameRate, quality }) => {
     openScriptedBrowser(sessionId, url, {
       width, height, frameRate, quality,
@@ -521,10 +451,7 @@ function registerIpc() {
   });
 }
 
-/**
- * Normalised coordinates need a rectangle to land in. Prefer the display the
- * page told us it is sharing; fall back to the primary one.
- */
+/** Screen bounds for an event: the shared display, or the primary one. */
 function boundsForEvent(event) {
   if (activeDisplayBounds) return activeDisplayBounds;
   if (event?.screen?.width && event?.screen?.height) {
@@ -533,8 +460,6 @@ function boundsForEvent(event) {
   }
   return screen.getPrimaryDisplay().bounds;
 }
-
-/* ── lifecycle ───────────────────────────────────────────────── */
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -547,14 +472,8 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(async () => {
     try {
       if (CHROME_LIKE_USER_AGENT) session.defaultSession.setUserAgent(CHROME_LIKE_USER_AGENT);
-      // A fixed port keeps http://localhost:<port> the same origin across
-      // restarts — everything the page persists (the pasted Firebase config,
-      // the signed-in auth session, this machine's id) lives in that origin's
-      // localStorage/IndexedDB. A random port meant a fresh, empty origin on
-      // almost every launch: config and sign-in silently vanished and the
-      // page bounced back to the unconfigured portal before doing anything
-      // visibly wrong. Falls back to a random port only if this one is
-      // somehow already taken (e.g. a previous instance still shutting down).
+      // A fixed port keeps the localhost origin (and its stored config and
+      // sign-in) stable across restarts. Random port only if it's taken.
       staticServer = await startStaticServer(PUBLIC_DIR, { port: 51820 }).catch((err) => {
         log.warn(`fixed port 51820 unavailable (${err.message}), falling back to a random port — sign-in may not persist across restarts`);
         return startStaticServer(PUBLIC_DIR);
@@ -581,32 +500,20 @@ if (!app.requestSingleInstanceLock()) {
   app.on('before-quit', async () => {
     quitting = true;
     closeAllScriptedBrowsers();
-    // Quitting with a remote key still held would leave it held on this
-    // desktop with nothing left running that could ever release it.
+    // Release held keys so nothing stays pressed after we exit.
     await releaseAll().catch(() => {});
     await staticServer?.close().catch(() => {});
   });
 }
 
 /**
- * The app mark, from the packaged `public/icons`.
- *
- * This has to be a real, multi-resolution file rather than the single 16px
- * bitmap that used to live here: Windows draws the window and taskbar icon at
- * 32 and 48px, and handed a 16px source it upscales into mush. The .ico
- * carries every size from 16 to 256 so each surface gets one rendered for it,
- * and `nativeImage` picks up `tray@2x.png` on its own next to `tray.png` for
- * HiDPI trays.
- *
- * Note this only covers a *running* app. The icon on the .exe itself, the
- * installer, and the Start-menu shortcut come from electron-builder's `icon`
- * settings in package.json — without those, Windows shows Electron's default
- * atom no matter what this function returns.
+ * App icon from `public/icons`. The .ico carries 16-256 px sizes for Windows;
+ * `tray@2x.png` is picked up for HiDPI. The .exe/installer icon comes from
+ * electron-builder's config in package.json.
  */
 function appIcon(name) {
   const image = nativeImage.createFromPath(path.join(PUBLIC_DIR, 'icons', name));
-  // An unreadable asset yields an empty image, and `new Tray()` throws on one.
-  // Starting with a poor icon beats not starting.
+  // new Tray() throws on an empty image.
   return image.isEmpty() ? nativeImage.createFromDataURL(FALLBACK_ICON_DATA_URL) : image;
 }
 

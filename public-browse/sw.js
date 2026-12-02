@@ -1,10 +1,6 @@
 /**
- * The Scramjet service worker for the browse origin.
- *
- * Every request a proxied page makes under /scramjet/ comes through here and
- * is fetched through bare-mux — whose transport, in this app, is the shell
- * page's MessagePort to the proxvocx client, and from there the direct fast
- * lane to the PC. Nothing is fetched from this device's own network.
+ * Scramjet service worker for the browse origin. Requests go through bare-mux,
+ * whose transport is the shell's MessagePort to the client and on to the PC.
  */
 importScripts('/scram/scramjet.all.js');
 
@@ -12,21 +8,10 @@ const { ScramjetServiceWorker } = $scramjetLoadWorker();
 const scramjet = new ScramjetServiceWorker();
 
 /*
- * Work around a deadlock in Scramjet 1.1.0.
- *
- * For every `set-cookie` on a subresource (a stylesheet, a script), the
- * worker tells the page about the cookie and *waits for the page to answer*
- * before finishing that response. But a page's service-worker messages are
- * held by the browser until the page reaches DOMContentLoaded — and a page
- * cannot reach DOMContentLoaded while its parser is blocked on that very
- * stylesheet or script. So any site whose CSS or JS sets a cookie (Wikipedia,
- * most sites with analytics) froze half-loaded forever.
- *
- * The worker's own cookie jar is updated right after the notification either
- * way, so every later request carries the cookie regardless; only the page's
- * `document.cookie` view waits, and the browser still delivers the message
- * once the page is ready. Capping the wait keeps the notification and drops
- * the deadlock.
+ * Workaround for a Scramjet 1.1.0 deadlock: on a subresource `set-cookie` the
+ * worker waits for the page to acknowledge, but the page can't receive
+ * messages until DOMContentLoaded, which that subresource is blocking. The
+ * worker's cookie jar updates regardless, so cap the wait.
  */
 const COOKIE_NOTIFY_WAIT_MS = 50;
 const dispatch = scramjet.dispatch.bind(scramjet);

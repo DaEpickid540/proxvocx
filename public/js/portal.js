@@ -1,9 +1,6 @@
 /**
- * Root portal. Two doors: the PC connector and the client app. Both now sign
- * in with Google and nothing else — the PC gets its own Google identity to
- * register itself under (replacing the old anonymous device account), and a
- * pairing code is still what actually hands a machine to an account, so a PC
- * signed in as one person can still be paired to somebody else's.
+ * Root portal with two entry points: the PC connector and the client app.
+ * Both sign in with Google; pairing is what grants an account a machine.
  */
 import {
   initFirebase,
@@ -37,8 +34,6 @@ function googleMark() {
     '<path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.3-5.7c-2 1.4-4.7 2.3-8.6 2.3-6.4 0-11.7-3.7-13.6-9.1l-7.8 6.1C6.5 42.6 14.6 48 24 48z"/>';
   return svg;
 }
-
-/* ── Firebase configuration ──────────────────────────────────── */
 
 function configModal({ dismissable = true } = {}) {
   return openModal((close) => {
@@ -88,8 +83,6 @@ function configModal({ dismissable = true } = {}) {
   }, { dismissable });
 }
 
-/* ── Google sign-in ──────────────────────────────────────────── */
-
 function signInModal(auth, { title, subtitle }) {
   return openModal((close) => {
     const problem = el('p', { class: 'notice notice--danger', hidden: true });
@@ -116,8 +109,6 @@ function signInModal(auth, { title, subtitle }) {
   });
 }
 
-/* ── Boot ────────────────────────────────────────────────────── */
-
 async function main() {
   let firebase;
   try {
@@ -139,10 +130,7 @@ async function main() {
   const user = await waitForAuth(auth);
   boot.hidden = true;
 
-  // The PC door still fast-paths a cached session — it should survive a
-  // reboot without demanding a fresh sign-in every time. The client door
-  // never does: landing there should always mean a Google prompt was just
-  // shown, so it always opens the modal below, forced-chooser and all.
+  // The PC reuses a cached session so it survives reboots. The client always prompts.
   if (user && localStorage.getItem('proxvocx.lastRole') === 'pc') {
     $('#pcCard').querySelector('.portal-card-cta').textContent =
       `Continue as ${user.displayName || user.email || 'your account'} →`;
@@ -177,8 +165,7 @@ async function main() {
     const signedIn = await signInModal(auth, copy);
     if (signedIn) {
       toast('Signed in', 'success');
-      // The client checks for this to tell a fresh sign-in from a resumed
-      // one — anything without it gets signed out and sent right back here.
+      // The client requires `?fresh=1` to accept the sign-in.
       location.href = role === 'client' ? `${destination}?fresh=1` : destination;
     }
   };

@@ -1,22 +1,7 @@
 /**
- * Runs a real, scripted browser tab on the PC's own network and hands its
- * pixels and navigation state to whoever is managing the WebRTC side of a
- * 'scripted' session.
- *
- * This is the answer to "I want scripts and WebSockets to actually work,
- * routed through the PC": there is no way to reconstruct arbitrary JS-driven
- * network behaviour (fetch, XHR, live sockets) in a client-side sandboxed
- * iframe without rebuilding a general-purpose proxy for every browser
- * network primitive. Instead, Electron's own Chromium runs the page for
- * real — offscreen, so nothing shows on the PC's actual display — and its
- * rendered frames and input are relayed exactly the way PC Control already
- * relays a whole desktop, just scoped to one window.
- *
- * Offscreen rendering (`webPreferences.offscreen`) is the right mechanism
- * here, not `desktopCapturer`: it captures a window's compositor output
- * directly regardless of on-screen visibility, so the tab never has to be
- * shown, positioned off-screen, or fought over with whatever the person at
- * the PC is actually doing with their own display.
+ * Runs a real, scripted browser tab on the PC's network for 'scripted'
+ * sessions, and hands its frames and navigation state to the WebRTC side.
+ * Rendered offscreen, so nothing appears on the PC's display.
  */
 import { BrowserWindow } from 'electron';
 
@@ -24,26 +9,14 @@ const DEFAULT_WIDTH = 1600;
 const DEFAULT_HEIGHT = 1000;
 const DEFAULT_FRAME_RATE = 60;
 /**
- * JPEG quality for the frames handed to the renderer.
- *
- * This is the first of two compressions the picture meets — WebRTC then
- * re-encodes it — so whatever this throws away is gone before the video codec
- * ever sees the frame, and the codec spends bits faithfully reproducing the
- * artefacts. At 70 that was plainly visible as mush on small text, which is
- * the one thing a browser is mostly made of. These frames cross a local IPC
- * boundary rather than the network, so the larger buffer costs memory
- * bandwidth on the PC, not anything the viewer waits for.
+ * JPEG quality for frames sent to the renderer. WebRTC re-encodes them, so
+ * lower values visibly blur small text. The frames only cross local IPC.
  */
 const DEFAULT_QUALITY = 92;
 
 const sessions = new Map(); // sessionId -> { win, width, height }
 
-/**
- * Only web pages, ever. The URL arrives from the remote viewer (the session
- * row, a typed address, a page's window.open), and loadURL() is privileged:
- * handed file:///C:/... it would happily render this PC's own files into the
- * stream, and other schemes can hand off to local protocol handlers.
- */
+/** http(s) only: the URL comes from the remote viewer, and loadURL() would render local files. */
 function isWebUrl(url) {
   try {
     const { protocol } = new URL(String(url));
@@ -69,9 +42,7 @@ export function openScriptedBrowser(sessionId, url, {
     show: false,
     webPreferences: {
       offscreen: true,
-      // Scripts running here are the whole point — this window renders one
-      // specific site the account chose to open, not arbitrary local content,
-      // and it never shares a session with the PC connector's own page.
+      // Isolated from the connector page's session; this window only renders the chosen site.
       contextIsolation: true,
       nodeIntegration: false,
       partition: `persist:scripted-browser`,
@@ -80,9 +51,7 @@ export function openScriptedBrowser(sessionId, url, {
 
   win.webContents.setFrameRate(frameRate);
   win.webContents.on('paint', (_event, _dirty, image) => {
-    // The frame's own size, not the size the window was opened at: those part
-    // company the moment resizeScriptedBrowser() is called, and the renderer
-    // sizes its canvas from whatever arrives here.
+    // Use the frame's size; it differs from the window's after a resize.
     const size = image.getSize();
     onFrame?.(image.toJPEG(quality), size.width, size.height);
   });
@@ -101,8 +70,7 @@ export function openScriptedBrowser(sessionId, url, {
     win.webContents.on(event, pushNavState);
   }
 
-  // New-window requests (target=_blank, window.open) become in-place
-  // navigations — there is only one tab in this session, by design.
+  // One tab per session, so new windows navigate in place.
   win.webContents.setWindowOpenHandler(({ url: target }) => {
     if (isWebUrl(target)) win.loadURL(target).catch(() => {});
     return { action: 'deny' };
@@ -118,11 +86,7 @@ export function openScriptedBrowser(sessionId, url, {
   });
 }
 
-/**
- * Re-renders the tab at a new size, in place. The session keeps its window,
- * its page and its history — this is a viewport change, not a reload — and the
- * next paint simply arrives with different dimensions.
- */
+/** Resizes the viewport in place, keeping the page and its history. */
 export function resizeScriptedBrowser(sessionId, width, height) {
   const entry = sessions.get(sessionId);
   if (!entry || !Number.isFinite(width) || !Number.isFinite(height)) return;
@@ -174,8 +138,6 @@ export function closeAllScriptedBrowsers() {
   for (const id of Array.from(sessions.keys())) closeScriptedBrowser(id);
 }
 
-/* ── input translation ───────────────────────────────────────── */
-
 function toPixels(event, width, height) {
   return { x: Math.round(event.x * width), y: Math.round(event.y * height) };
 }
@@ -212,11 +174,7 @@ function wheelEvent(wc, event, width, height) {
   });
 }
 
-/**
- * DOM `KeyboardEvent.key` values map onto Electron's `sendInputEvent`
- * keyCode strings almost one-to-one; the handful of renamed arrow/space keys
- * are the only real divergence.
- */
+/** DOM `key` values that differ from Electron's sendInputEvent keyCode names. */
 const KEY_RENAME = {
   ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
   ' ': 'Space', Escape: 'Escape', Control: 'Control', Alt: 'Alt', Shift: 'Shift',
@@ -246,8 +204,7 @@ function keyEvent(wc, event) {
 
   if (event.a === 'down') {
     wc.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
-    // A plain single character also needs a 'char' event to actually appear
-    // in a text field — keyDown alone only fires JS keydown handlers.
+    // Printable keys also need a 'char' event to type into a field.
     if (event.key.length === 1) {
       wc.sendInputEvent({ type: 'char', keyCode: event.key, modifiers });
     }

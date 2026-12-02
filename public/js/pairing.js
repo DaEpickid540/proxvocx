@@ -1,16 +1,7 @@
 /**
- * One-time pairing that becomes permanent — and can be repeated to add a
- * second (or third) account to the same PC, since ownership is a set, not a
- * single slot.
- *
- * The PC publishes a short-lived code at `pairing/{code}`. A signed-in client
- * that knows the code stamps its uid onto that node. The PC — the only party
- * the rules trust to do so — then *adds* that uid to `machines/{id}/owners`
- * (never replacing whoever was already there) and burns the code. From then
- * on the machine appears under `users/{uid}/machines` on *every* device that
- * account signs in on, so the code is never needed again for that account.
- * Issuing a fresh code and having a different Google account claim it is how
- * a second account gets added to the same PC.
+ * Pairing: the PC publishes a short-lived code, a signed-in client claims it,
+ * and the PC adds that uid to its owners and deletes the code. Ownership is a
+ * set, so repeating this with another Google account adds a second owner.
  *
  *   PC                          Firebase                    client
  *   ──                          ────────                    ──────

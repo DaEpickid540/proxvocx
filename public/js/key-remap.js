@@ -1,14 +1,7 @@
 /**
- * Viewer-side key remapping for PC Control.
- *
- * A rule turns one physical key on *this* keyboard into a different key on the
- * PC — the Chromebook's Search key into Shift, say, since it sits exactly where
- * a PC keyboard's Caps Lock does. It is applied before anything leaves the
- * viewer, so the PC only ever sees the key you meant.
- *
- * Rules are kept per device, in this browser's storage, not on the account:
- * they describe a physical keyboard, and the Chromebook that needs Search →
- * Shift is not the Windows laptop signed into the same account.
+ * Viewer-side key remapping for PC Control (e.g. a Chromebook's Search key to
+ * Shift). Applied before input leaves the viewer. Stored per browser, not per
+ * account, because rules describe a physical keyboard.
  */
 
 const STORAGE_KEY = 'proxvocx.keyRemap';
@@ -16,11 +9,7 @@ const STORAGE_KEY = 'proxvocx.keyRemap';
 /** Sends nothing at all — for a key you keep hitting by accident. */
 export const DISABLED = 'None';
 
-/**
- * Keys a rule can send. `KeyboardEvent.code` values, because that is what the
- * host maps to a physical key; the second item is the `key` name that goes
- * with it, which the host only uses as a fallback.
- */
+/** Keys a rule can send: `[code, key]`. The host maps `code`; `key` is a fallback. */
 export const REMAP_TARGETS = [
   ['Modifiers', [
     ['ShiftLeft', 'Shift', 'Left Shift'],
@@ -96,8 +85,7 @@ export function loadRemap() {
   try {
     const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
     if (!parsed || typeof parsed !== 'object') return {};
-    // Anything not in the target list is dropped rather than trusted: a rule
-    // that sends a code the host cannot map would just silently do nothing.
+    // Drop targets the host can't map.
     return Object.fromEntries(Object.entries(parsed).filter(([, to]) => TARGETS_BY_CODE.has(to)));
   } catch {
     return {};
@@ -109,11 +97,9 @@ export function saveRemap(map) {
 }
 
 /**
- * What a physical key should be sent as: `{ code, key }`, or `null` for "send
- * nothing". Keys without a rule pass through untouched.
- *
- * Old Firefox reports the Search/Windows key as `OSLeft`/`OSRight` rather than
- * `MetaLeft`/`MetaRight`, so a rule on one covers the other.
+ * What a physical key should be sent as: `{ code, key }`, or `null` to send
+ * nothing. Unmapped keys pass through. `OSLeft`/`OSRight` (old Firefox) match
+ * `MetaLeft`/`MetaRight` rules.
  */
 export function resolveKey(map, code, key) {
   const alias = { OSLeft: 'MetaLeft', OSRight: 'MetaRight' }[code];
