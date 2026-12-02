@@ -1,29 +1,14 @@
 /**
- * Browser mode's native engine: Scramjet, running in this browser.
+ * Browser mode's native engine: the real page runs here through Scramjet,
+ * with every byte still loaded through the PC.
  *
- * The other two engines either render a script-free rewrite of the page
- * (client-browser.js) or stream a video of a real tab on the PC
- * (client-scripted-browser.js). This one runs the real page, JavaScript and
- * all, right here — so text is real text, video is real video, and scrolling
- * runs at this screen's refresh rate — while every byte it loads still comes
- * from the PC.
- *
- * Scramjet itself lives in an iframe on a *separate origin* (the browse site,
- * public-browse/), never on this one: pages it proxies run their scripts on
- * whatever origin hosts it, and this origin holds the sign-in that controls
- * the PC. That shell has no network of its own. It is handed one MessagePort
- * at start-up, and everything Scramjet fetches or opens comes down that port
- * to here, where it is carried over the fast lane (fetch-tunnel.js) to the PC.
- *
- * So the one thing this module does, besides driving the URL bar and the tab
- * strip, is relay: port ↔ fast lane, for requests and for WebSockets.
- *
- * The tabs themselves live in the shell — each is a Scramjet frame there, so
- * a page that opens a window (a sign-in popup, a target="_blank" link) gets a
- * real sibling tab it can talk to. The shell reports the list; this module
- * draws it above the URL bar and sends back what gets clicked.
+ * Scramjet lives in an iframe on a separate origin (public-browse/), because
+ * proxied pages run scripts on that origin and this one holds the sign-in.
+ * The shell has no network: this module relays its MessagePort to the fast
+ * lane (fetch-tunnel.js), and draws the tab strip the shell reports.
  */
 import { normaliseUrl } from './client-browser.js';
+import { browserChrome, hostOf } from './browser-chrome.js';
 import { el } from './ui.js';
 
 const HANDSHAKE_READY = 'proxvocx-browse-ready';
@@ -33,8 +18,9 @@ const SHELL_TIMEOUT_MS = 20_000;
 export function createNativeBrowserViewer({
   getMachineId, transport, browseOrigin, elements, onStatus, onUnavailable, onNotice,
 }) {
-  const { stage, overlay, overlayTitle, overlayMessage, urlInput, urlLock, loadBar,
+  const { stage, overlay, overlayTitle, overlayMessage, urlInput,
           backBtn, forwardBtn, tabList } = elements;
+  const { showOverlay, startLoading, finishLoading, setLock } = browserChrome(elements);
   const blankOverlay = { title: overlayTitle.textContent, message: overlayMessage.textContent };
 
   let frame = null;
@@ -50,8 +36,6 @@ export function createNativeBrowserViewer({
   /** The address last put in the URL bar, so a title change alone leaves what is being typed there. */
   let shownUrl = null;
 
-  /* ── the shell ──────────────────────────────────────────────── */
-
   function ensureShell() {
     if (shellReady) return shellReady;
     shellReady = new Promise((resolve, reject) => {
@@ -66,13 +50,10 @@ export function createNativeBrowserViewer({
       )), SHELL_TIMEOUT_MS);
 
       onWindowMessage = (event) => {
-        // The shell announces itself; only that exact frame, from that exact
-        // origin, is given the port.
+        // Only that frame, from the browse origin, gets the port.
         if (event.origin !== browseOrigin || event.source !== frame?.contentWindow) return;
         if (event.data?.type !== HANDSHAKE_READY) return;
-        // One handshake per shell. Anything running in the shell's origin can
-        // post as the shell (a proxied page that escaped Scramjet included);
-        // a second "ready" must not be able to swap the port out.
+        // One handshake per shell, so a page inside it can't swap the port.
         if (port) return;
         const channel = new MessageChannel();
         port = channel.port1;
@@ -81,10 +62,7 @@ export function createNativeBrowserViewer({
       };
       window.addEventListener('message', onWindowMessage);
 
-      // The shell announces itself while it loads, before the frame's load
-      // event. A frame that finishes loading and has still said nothing is an
-      // error page (site not deployed, or unreachable) — no need to sit out
-      // the full timeout to know that.
+      // The shell announces itself before load; a loaded frame that hasn't is an error page.
       let announced = false;
       const markAnnounced = (event) => {
         if (event.source === frame?.contentWindow && event.data?.type === HANDSHAKE_READY) announced = true;
@@ -120,8 +98,7 @@ export function createNativeBrowserViewer({
         finishLoading();
         return;
       case 'nav':
-        // The active tab changed, or its address or title did. A tab with no
-        // address is a new, empty one.
+        // Active tab changed or updated. No URL means a new, empty tab.
         if (!message.url) {
           showBlank();
           return;
@@ -153,8 +130,6 @@ export function createNativeBrowserViewer({
       default:
     }
   }
-
-  /* ── relaying ───────────────────────────────────────────────── */
 
   async function relayFetch({ id, url, method, headers, body }) {
     const controller = new AbortController();
@@ -194,8 +169,6 @@ export function createNativeBrowserViewer({
     sockets.set(id, socket);
   }
 
-  /* ── navigation (the surface client.js drives) ──────────────── */
-
   async function go(rawUrl) {
     const machineId = getMachineId();
     if (!machineId) {
@@ -233,11 +206,7 @@ export function createNativeBrowserViewer({
 
   const command = (t) => () => port?.postMessage({ t });
 
-  /**
-   * A new, empty tab. Before the shell is up there is only the one tab this
-   * page shows, and it is already empty or about to be used; after, the shell
-   * opens it and reports back.
-   */
+  /** New empty tab. Before the shell is ready, the single tab here is reused. */
   function newTab() {
     if (port) port.postMessage({ t: 'tab-new' });
     else showBlank();
@@ -262,15 +231,12 @@ export function createNativeBrowserViewer({
     renderTabs();
   }
 
-  /* ── tab strip ──────────────────────────────────────────────── */
-
   function renderTabs() {
     if (!tabList) return;
     const list = tabState.tabs.length
       ? tabState.tabs
       : [{ id: null, url: '', title: '', loading: false }];
-    // Redrawn whole on every report (titles change under it), so keyboard
-    // focus on a tab has to be carried across.
+    // Redrawn on every report, so preserve keyboard focus.
     const focused = tabList.contains(document.activeElement)
       ? { id: document.activeElement.closest('.tab')?.dataset.id, part: document.activeElement.className }
       : null;
@@ -300,8 +266,7 @@ export function createNativeBrowserViewer({
     }));
     if (focused) tabList.querySelector(`.tab[data-id="${focused.id}"] .${focused.part}`)?.focus();
 
-    // Keep the active tab in view. Not scrollIntoView: that scrolls every
-    // ancestor too, and the page has no business moving for this.
+    // Not scrollIntoView, which would scroll every ancestor too.
     const current = tabList.querySelector('.tab.active');
     if (current) {
       const { offsetLeft: left, offsetWidth: width } = current;
@@ -309,8 +274,6 @@ export function createNativeBrowserViewer({
       else if (left + width > tabList.scrollLeft + tabList.clientWidth) tabList.scrollLeft = left + width - tabList.clientWidth;
     }
   }
-
-  /* ── chrome ─────────────────────────────────────────────────── */
 
   /** The empty-tab page: the start screen, with the URL bar cleared for typing. */
   function showBlank() {
@@ -325,33 +288,9 @@ export function createNativeBrowserViewer({
   }
 
   function updateNavButtons() {
-    // Scramjet keeps the page's real history inside the shell; there is no
-    // cheap way to ask it how deep that is, so both stay available.
+    // History depth isn't available from Scramjet, so both buttons stay enabled.
     backBtn.disabled = !port;
     forwardBtn.disabled = !port;
-  }
-
-  function showOverlay(title, message) {
-    overlayTitle.textContent = title;
-    overlayMessage.textContent = message;
-    overlay.hidden = false;
-    stage.dataset.state = 'empty';
-  }
-
-  function startLoading() {
-    loadBar.style.opacity = '1';
-    loadBar.style.width = '18%';
-    requestAnimationFrame(() => { loadBar.style.width = '72%'; });
-  }
-
-  function finishLoading() {
-    loadBar.style.width = '100%';
-    setTimeout(() => { loadBar.style.opacity = '0'; loadBar.style.width = '0'; }, 260);
-  }
-
-  function setLock(url) {
-    try { urlLock.classList.toggle('secure', new URL(url).protocol === 'https:'); }
-    catch { urlLock.classList.remove('secure'); }
   }
 
   renderTabs();
@@ -367,10 +306,6 @@ export function createNativeBrowserViewer({
   };
 }
 
-function hostOf(url) {
-  try { return new URL(url).host; } catch { return url || ''; }
-}
-
 /** A tab's stand-in for a favicon: the first letter of its site. */
 function initialOf(tab) {
   let host = '';
@@ -379,12 +314,8 @@ function initialOf(tab) {
 }
 
 /**
- * Where the browse site lives, or null when there is none to use.
- *
- * In order: an override saved in this browser (for local development), the
- * one set in firebase-config.js, then the convention the README sets up — a
- * second Hosting site named after this one plus "-browse". Never this page's
- * own origin: the whole point of the browse site is that it is not this one.
+ * The browse site's origin, or null: a local override, then firebase-config.js,
+ * then the `<site>-browse` convention. Never this page's own origin.
  */
 export function resolveBrowseOrigin(configured) {
   const candidates = [];

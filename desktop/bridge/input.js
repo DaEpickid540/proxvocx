@@ -1,19 +1,13 @@
 /**
- * Replays remote input on the real desktop.
- *
- * The actual key and mouse synthesis needs a native module, which is the one
- * part of this app that cannot be pure JavaScript. It is an *optional*
- * dependency on purpose: if it is missing or fails to build, the connector
- * still runs and control sessions simply become view-only rather than the
- * whole app refusing to start.
+ * Replays remote input on the real desktop. Synthesis needs a native module,
+ * kept optional so that if it's missing the connector still runs, view-only.
  */
 
 let backend = null;
 let probing = null;
 let reason = 'not probed yet';
 
-/** One probe, shared: callers that arrive while it is in flight wait for it
- *  rather than reading a backend that has not been assigned yet. */
+/** Shared probe: concurrent callers wait for the same load. */
 function loadBackend() {
   probing ??= probeBackend();
   return probing;
@@ -22,8 +16,7 @@ function loadBackend() {
 async function probeBackend() {
   try {
     const nut = await import('@nut-tree-fork/nut-js');
-    // Zero delays: the viewer already paces events, and nut's defaults add
-    // ~100ms per action which makes dragging unusable.
+    // The viewer paces events; nut's default ~100 ms delay makes dragging unusable.
     nut.mouse.config.autoDelayMs = 0;
     nut.keyboard.config.autoDelayMs = 0;
     backend = nut;
@@ -36,24 +29,12 @@ async function probeBackend() {
 }
 
 /**
- * True relative mouse motion, for games that use the Pointer Lock API.
+ * Relative mouse motion for Pointer Lock games (Windows only).
  *
- * nut-js/libnut only ever offer SetCursorPos-style absolute warping — there
- * is no relative primitive anywhere in that stack. On Windows, Chromium's
- * Pointer Lock computes movementX/Y from the raw-input (WM_INPUT) mouse
- * queue while locked, specifically *not* from cursor-position deltas, so a
- * SetCursorPos-based nudge either produces no motion the game can see or
- * fights with the browser's own handling of the (hidden, locked) cursor.
- * Reported as a game's camera spasming or spinning on every move — not
- * occasionally; structurally, every single injected move was affected.
- *
- * SendInput's relative MOUSEEVENTF_MOVE — no MOUSEEVENTF_ABSOLUTE — injects
- * into that same low-level mouse queue as a real device would, which is what
- * actually reaches a locked page. koffi calls it directly via user32.dll; no
- * native compile step, so it stays an optional dependency like nut-js.
- * Windows-only: this specific failure mode is a Windows Pointer Lock
- * implementation detail, and absolute nudging remains the mouse-look path on
- * other platforms.
+ * nut-js only warps the cursor absolutely, but Chromium's Pointer Lock on
+ * Windows reads raw input (WM_INPUT), so games never see those moves. A
+ * relative SendInput move enters the same queue a real mouse does. Called
+ * through koffi so no native build is needed. Other platforms nudge the cursor.
  */
 let sendInput = null;
 let sendInputProbed = false;
@@ -63,8 +44,7 @@ async function loadSendInput() {
   sendInputProbed = true;
   if (process.platform !== 'win32') return null;
   try {
-    // koffi is CJS; dynamic import() into this ESM module exposes its
-    // module.exports as the default export.
+    // koffi is CJS; its module.exports arrives as the default export.
     const koffi = (await import('koffi')).default;
     const user32 = koffi.load('user32.dll');
     const MOUSEINPUT = koffi.struct('MOUSEINPUT', {
@@ -78,8 +58,7 @@ async function loadSendInput() {
       size: koffi.sizeof(INPUT),
     };
   } catch {
-    // Falls back to cursor-nudging below — worse for a Pointer-Locked game,
-    // but still functional for everything else this module does.
+    // Fall back to cursor nudging.
     sendInput = null;
   }
   return sendInput;
@@ -104,23 +83,12 @@ export async function injectInput(event, bounds) {
   const nut = await loadBackend();
   if (!nut) throw new Error(reason);
 
-  // Mouse-move events arrive far faster than an IPC round trip to nut-js
-  // completes — the viewer paces them at up to ~125Hz, one native call away.
-  // Handling them as they arrive, unserialized, meant two in-flight moves
-  // could each read the cursor's position before the other had written its
-  // own, so one delta silently overwrote the other instead of both applying.
-  // Under a fast flick that dropped or reordered enough deltas to feel like
-  // the cursor was fighting the mouse — reported as a game's camera randomly
-  // "tripping out" or spinning. Queuing every position-touching call behind
-  // the previous one's completion is what actually fixes that, not just
-  // caching the position (below) — the cache only removes the read half of
-  // the race, not the write-ordering half.
+  // Pointer calls are serialised: moves arrive faster than nut's native calls
+  // complete, and concurrent calls overwrite each other's position updates.
   if (event.t === 'p' || event.t === 'pr' || event.t === 'w') {
     const coalesced = coalesceMove(nut, event, bounds);
     if (coalesced) return coalesced;
-    // Anything else that touches the pointer closes the open move slot: a
-    // move that arrives after this press must be applied after it, not
-    // folded into a move queued before it.
+    // Any other pointer event closes the move slot so later moves stay after it.
     moveSlot = null;
     return enqueue(() => {
       if (event.t === 'pr') return pointerRelEvent(nut, event);
@@ -139,22 +107,14 @@ export async function injectInput(event, bounds) {
 }
 
 /**
- * Keys this connector has pressed and not yet released.
- *
- * The viewer keeps its own list and is the first line of defence, but it can
- * only ever release what it saw pressed — and it is exactly the events it
- * never sees (a chord the browser or ChromeOS swallowed, a tab closed
- * mid-keystroke, a connection that dropped between the down and the up) that
- * strand a modifier here. This side is the one that knows the truth, because
- * this side is the one that pressed the key.
+ * Keys this connector has pressed and not released. The viewer tracks its
+ * own, but only this side knows for sure, e.g. after a dropped connection.
  */
 const pressedKeys = new Set();
 
 /** Lets go of everything, in reverse order of pressing. Never throws. */
 async function releaseAllKeys(nut) {
-  // Reversed so a chord comes apart the way a hand would: Ctrl+Shift+X lets
-  // go of X first, not of Ctrl, which would otherwise deliver a bare Shift+X
-  // to whatever is focused on the way out.
+  // Release in reverse so a chord doesn't leave a bare Shift+X behind.
   const keys = Array.from(pressedKeys).reverse();
   pressedKeys.clear();
   for (const mapped of keys) {
@@ -178,23 +138,15 @@ let mouseQueue = Promise.resolve();
 /** Runs `task` after every previously queued mouse task has settled. */
 function enqueue(task) {
   const run = mouseQueue.then(task, task);
-  // Swallow so one failed task does not wedge every task queued after it —
-  // the caller of enqueue() still sees its own rejection via `run`.
+  // Swallow here so one failure doesn't block the queue; the caller still sees it via `run`.
   mouseQueue = run.catch(() => {});
   return run;
 }
 
 /**
- * The move task that is queued but has not started yet, if there is one.
- *
- * The queue above keeps moves in order, but on its own it also keeps every
- * one of them: if the native calls fall behind the rate moves arrive at — a
- * busy PC, a burst after a network hiccup — the backlog grows and the cursor
- * trails further and further behind the hand, replaying positions that are
- * long out of date. Only the latest absolute position matters, and relative
- * motion can be summed, so a move that arrives while another is still waiting
- * is merged into it instead of queued behind it. The result is a queue that
- * can never be more than one move deep, however far behind it gets.
+ * The queued move that hasn't started yet. New moves merge into it (latest
+ * absolute position wins, relative deltas add), so the queue never holds more
+ * than one move and the cursor can't fall behind.
  */
 let moveSlot = null;
 
@@ -226,11 +178,8 @@ function coalesceMove(nut, event, bounds) {
 }
 
 /**
- * Where the cursor actually is, tracked locally instead of re-read from the
- * OS on every relative move — nut-js's own getPosition() is itself an IPC
- * round trip, and calling it per event was the other half of the race this
- * queue exists to close. Cleared whenever an absolute move lands, so the two
- * kinds of positioning can never drift apart from each other.
+ * Cursor position tracked locally, since nut's getPosition() is a slow round
+ * trip. Cleared on every absolute move.
  */
 let cachedPos = null;
 
@@ -248,9 +197,7 @@ function buttonOf(nut, name) {
 }
 
 async function pointerEvent(nut, event, bounds) {
-  // Under Pointer Lock the viewer has no meaningful x/y — it is driving via
-  // relative deltas instead (see pointerRelEvent) — so a click there must not
-  // also snap the cursor back to some stale absolute position.
+  // Under Pointer Lock the x/y is meaningless, so don't warp the cursor.
   if (!event.rel) {
     const { x, y } = toPixels(event, bounds);
     cachedPos = { x, y };
@@ -284,17 +231,9 @@ async function pointerRelEvent(nut, event) {
 }
 
 /**
- * Leftover scroll pixels that did not add up to a whole notch yet.
- *
- * Browsers report pixels and nut counts notches, and the old rounding gave
- * *any* non-zero delta at least one full notch. A mouse wheel produces one
- * ~100px delta per notch so that was invisible there, but a precision
- * trackpad — every Chromebook — produces a stream of 2–10px deltas for the
- * same gesture, each of which was being promoted to a whole notch. A gentle
- * two-finger scroll therefore arrived on the PC as ten or twenty notches and
- * the page shot past whatever you were reading. Carrying the remainder
- * forward makes a hundred pixels of gesture equal a hundred pixels of scroll,
- * however finely they were reported.
+ * Browsers report scroll in pixels and nut in notches. Trackpads send many
+ * small deltas, so the remainder carries forward instead of each delta
+ * rounding up to a whole notch.
  */
 const PIXELS_PER_NOTCH = 100;
 let scrollDebtX = 0;
@@ -305,20 +244,14 @@ async function wheelEvent(nut, event, bounds) {
   cachedPos = { x, y };
   await nut.mouse.setPosition(new nut.Point(x, y));
 
-  // A reversal means a new gesture, and carrying the old one's leftovers into
-  // it would spend them in the wrong direction. Only an actual reversal: a
-  // zero delta on one axis is a scroll along the *other* one, not a change of
-  // mind about this one, and `Math.sign(0) === -Math.sign(0)` would otherwise
-  // read it as one and throw the gesture's progress away.
+  // Reset the remainder on a direction change (a zero delta is not a reversal).
   if (reversed(event.dy, scrollDebtY)) scrollDebtY = 0;
   if (reversed(event.dx, scrollDebtX)) scrollDebtX = 0;
 
   scrollDebtY += event.dy || 0;
   scrollDebtX += event.dx || 0;
 
-  // Whole notches only; the fraction stays on the books for the next event.
-  // Clamped so a single flung gesture cannot ask for a hundred notches at
-  // once, which nut replays one blocking call at a time.
+  // Clamped: nut replays notches one blocking call at a time.
   const take = (debt) => clamp(Math.trunc(debt / PIXELS_PER_NOTCH), -10, 10);
 
   const stepsY = take(scrollDebtY);
@@ -338,13 +271,7 @@ async function wheelEvent(nut, event, bounds) {
 
 const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
 
-/**
- * What is left over after the whole notches have been spent — but never more
- * than one notch's worth. A hard fling reports thousands of pixels in a
- * single event and the ±10 clamp above deliberately refuses to replay all of
- * them at once; without this the unspent remainder would simply sit there and
- * be added to whatever you scrolled next, minutes later.
- */
+/** Cap the carried remainder at one notch so a hard fling doesn't leak into the next scroll. */
 const keepFraction = (debt) => clamp(debt, -PIXELS_PER_NOTCH, PIXELS_PER_NOTCH);
 
 /** True only when `delta` genuinely pushes against an existing debt. */
@@ -381,10 +308,7 @@ async function setClipboard(nut, value) {
   }
 }
 
-/**
- * `KeyboardEvent.code` is a physical key, which is exactly what a synthesiser
- * wants — the layout is applied by the OS on the other end.
- */
+/** `code` is the physical key; the OS applies the layout. */
 function mapKey(nut, code, key) {
   const K = nut.Key;
   if (!code) return null;

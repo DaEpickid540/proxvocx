@@ -1,46 +1,30 @@
 /**
- * Browser mode: a mini browser whose network stack is the PC.
+ * Safe browser engine: every byte is fetched by the PC, over the direct
+ * WebRTC lane (fetch-tunnel.js) when open, otherwise the Firebase queue.
  *
- * Every byte on screen was fetched by the connector and carried back — over a
- * direct WebRTC data channel when one is open (fetch-tunnel.js), otherwise
- * through the Firebase request queue. The rendered document lives in a sandboxed iframe *without*
- * `allow-scripts`, so nothing from the remote site ever executes here. That
- * costs us dynamic pages, and buys a viewer that cannot be attacked by what
- * it renders.
- *
- * Because the iframe is `srcdoc` + `allow-same-origin`, it inherits this
- * origin and the parent can reach into its document — which is how navigation
- * is driven without giving the page any script of its own.
+ * Pages render in a sandboxed srcdoc iframe without `allow-scripts`, so no
+ * remote code runs here. `allow-same-origin` lets the parent drive navigation
+ * inside it.
  */
 import { proxyRequest, ProxyError, responseText, responseDataUrl, responseKind } from './proxy-client.js';
+import { browserChrome, hostOf } from './browser-chrome.js';
 import { formatBytes } from './ui.js';
 
-/**
- * Subresources are individually proxied, so how many a page may pull depends
- * on the lane they travel. Through the database every one is four round trips
- * and a write of its whole body, so the lid stays low. Over the direct fast
- * lane (fetch-tunnel.js) they are one hop each and cost no database quota, so
- * a page gets its images rather than the first forty of them.
- */
+/** Subresource limits per lane: the database lane is slow and costs quota, the fast lane isn't. */
 const LIMITS = {
   slow: { subresources: 40, concurrency: 6, cssUrls: 24, cssConcurrency: 4 },
   fast: { subresources: 250, concurrency: 12, cssUrls: 64, cssConcurrency: 8 },
 };
 
-/**
- * Images, stylesheets and fonts already fetched this session, so a logo or a
- * stylesheet shared by every page on a site crosses the link once rather than
- * once per click. Kept in memory only and bounded by size; cleared on reset.
- */
+/** In-memory, size-bounded cache of images, stylesheets and fonts; cleared on reset. */
 const SUBRESOURCE_CACHE_MAX_CHARS = 48 * 1024 * 1024;
 
-/**
- * `request` is injectable so the rewriting pipeline can be exercised without a
- * live PC on the other end; it defaults to the real Firebase round trip.
- */
+/** `request` is injectable for testing; defaults to the Firebase round trip. */
 export function createMiniBrowser({ db, getMachineId, elements, onStatus, request, isFast = () => false }) {
-  const { frame, stage, overlay, overlayTitle, overlayMessage, urlInput, urlLock, loadBar,
+  const { frame, stage, overlay, urlInput,
           backBtn, forwardBtn } = elements;
+  const view = browserChrome(elements);
+  const { showOverlay, finishLoading, setLock } = view;
 
   const fetchPage = request || ((machineId, spec, options) =>
     proxyRequest(db, machineId, spec, options));
@@ -55,11 +39,7 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
 
   const limits = () => (isFast(getMachineId()) ? LIMITS.fast : LIMITS.slow);
 
-  /**
-   * A GET for an image, stylesheet or font — from the cache when it can be,
-   * and shared when the same URL is already on its way (the same background
-   * image referenced by three stylesheets is one request, not three).
-   */
+/** GET for an image, stylesheet or font, cached and de-duplicated while in flight. */
   function fetchSubresource(machineId, spec, options) {
     const key = `${machineId} ${spec.url}`;
     const hit = subCache.get(key);
@@ -87,8 +67,6 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
     subInFlight.set(key, promise);
     return promise;
   }
-
-  /* ── navigation ────────────────────────────────────────────── */
 
   async function go(rawUrl, { pushHistory = true } = {}) {
     const machineId = getMachineId();
@@ -160,8 +138,6 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
     }
   }
 
-  /* ── rendering ─────────────────────────────────────────────── */
-
   async function render(response, finalUrl) {
     releaseObjectUrls();
     const kind = responseKind(response);
@@ -192,10 +168,7 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
     hydrateInlineStyles(inlineStyles, finalUrl, live).catch(() => {});
   }
 
-  /**
-   * Strips anything executable, absolutises every URL against the page's real
-   * address, and tags the resources worth fetching through the proxy.
-   */
+/** Strips scripts, absolutises URLs, and tags resources to fetch through the proxy. */
   function prepareDocument(doc, baseUrl) {
     for (const node of doc.querySelectorAll('script, noscript, object, embed, applet')) {
       node.remove();
@@ -239,11 +212,8 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
       form.setAttribute('action', resolve(action || '', baseUrl) || baseUrl);
     }
 
-    // A <picture>'s <source>s are what the browser would really have shown —
-    // often the only sharp or modern-format version of the image. They used
-    // to be left in place untouched, which meant this device fetched them
-    // straight from the real site, around the PC entirely. The best one is
-    // folded into the <img> as its srcset, and the sources go.
+    // Fold the best <picture> <source> into the <img> srcset and remove the
+    // sources, so this device never fetches them directly.
     for (const picture of doc.querySelectorAll('picture')) {
       const img = picture.querySelector('img');
       const chosen = Array.from(picture.querySelectorAll('source[srcset], source[data-srcset]')).find((source) => {
@@ -262,11 +232,8 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
     for (const img of doc.querySelectorAll('img')) {
       const srcset = img.getAttribute('srcset') || img.getAttribute('data-srcset');
       const plain = absolutise(img, 'src') || absolutise(img, 'data-src');
-      // On the fast lane, the srcset candidate that matches this screen —
-      // a Chromebook's 2x display showing the 1x image is exactly the
-      // "everything looks soft" the old srcset-stripping produced. On the
-      // database lane the plain src is kept (smaller, and inside the size
-      // cap), falling back to the smallest candidate when there is no src.
+      // Fast lane: the srcset candidate for this screen's density. Database
+      // lane: the plain src, or the smallest candidate.
       const widthHint = Number(img.getAttribute('width')) || cssWidth;
       const fromSet = srcset ? pickSrcset(srcset, baseUrl, Math.min(widthHint, cssWidth), fast) : null;
       const src = (fast && fromSet) || plain || fromSet;
@@ -274,8 +241,7 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
       if (src && want('image', src)) img.dataset.proxySrc = src;
     }
 
-    // Media and image inputs are not proxied; the CSP below would refuse them
-    // anyway, and removing the address keeps it from ever being attempted.
+    // Media isn't proxied; remove the URL so it's never fetched directly.
     for (const node of doc.querySelectorAll('video, audio, source, track, input[type="image"]')) {
       node.removeAttribute('src');
       node.removeAttribute('poster');
@@ -297,13 +263,9 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
     }
     for (const frameNode of doc.querySelectorAll('iframe, frame')) frameNode.remove();
 
-    // Inline styles can reach out for background images and web fonts too.
-    // Blank them before this ever reaches the iframe — the browser fetches a
-    // CSS url() on its own, sandbox or not, so leaving the real one in even
-    // briefly would let this device's IP leak straight to the target site.
-    // The original text is kept here, off to the side, and patched back in
-    // wholesale once the async hydration pass has fetched each reference
-    // through the proxy.
+    // Blank inline-style url()s now (the browser would fetch them even in the
+    // sandbox and leak this device's IP), keep the originals, and restore them
+    // after the proxied fetches complete.
     const inlineStyles = [];
     let styleIndex = 0;
     for (const style of doc.querySelectorAll('style')) {
@@ -380,17 +342,12 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
   }
 
   /**
-   * Fetches every background-image / @font-face url() in one CSS blob through
-   * the proxy and returns the CSS with each one swapped for the data: URI
-   * that came back (or blanked, if it failed) — a single pass over the
-   * *original* text, so there is never an intermediate DOM state holding a
-   * real, fetchable remote URL.
+   * Replaces each url() in a CSS blob with the proxied data: URI (or blanks
+   * it), in one pass over the original text.
    */
   async function rewriteCssUrls(cssText, baseUrl, machineId) {
     if (!cssText) return '';
-    // Imports are unsupported and dropped outright — strip them before
-    // scanning for url()s, or an `@import url(...)` gets fetched as though
-    // it were a background image only to have the whole rule thrown away.
+    // @import is unsupported; strip it first so its url() isn't fetched.
     const withoutImports = cssText.replace(/@import[^;]+;/gi, '');
     if (!machineId) return blankCssUrls(withoutImports);
 
@@ -435,8 +392,6 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
     });
   }
 
-  /* ── in-frame interception ─────────────────────────────────── */
-
   function attachInterceptors(baseUrl, doc) {
     if (!doc) return;
 
@@ -450,8 +405,7 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
       go(href);
     }, true);
 
-    // `allow-forms` lets the browser fire submit; we cancel it and replay the
-    // submission through the proxy instead.
+    // Cancel native submits and replay them through the proxy.
     doc.addEventListener('submit', (event) => {
       event.preventDefault();
       const form = event.target;
@@ -514,13 +468,7 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
     }
   }
 
-  /* ── frame plumbing ────────────────────────────────────────── */
-
-  /**
-   * Assigning `srcdoc` swaps the document asynchronously, so anything that
-   * reaches into `contentDocument` has to wait for the load event or it will
-   * be talking to the page we just navigated away from.
-   */
+  /** `srcdoc` loads asynchronously, so wait for load before touching contentDocument. */
   function writeDocument(html) {
     overlay.hidden = true;
     return new Promise((resolve) => {
@@ -536,13 +484,6 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
     });
   }
 
-  function showOverlay(title, message) {
-    overlayTitle.textContent = title;
-    overlayMessage.textContent = message;
-    overlay.hidden = false;
-    stage.dataset.state = 'empty';
-  }
-
   function releaseObjectUrls() {
     for (const url of objectUrls) URL.revokeObjectURL(url);
     objectUrls = [];
@@ -550,33 +491,13 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
 
   function startLoading() {
     stage.dataset.state = 'loading';
-    loadBar.style.opacity = '1';
-    loadBar.style.width = '18%';
-    requestAnimationFrame(() => { loadBar.style.width = '72%'; });
-  }
-
-  function finishLoading() {
-    loadBar.style.width = '100%';
-    setTimeout(() => {
-      loadBar.style.opacity = '0';
-      loadBar.style.width = '0';
-    }, 260);
+    view.startLoading();
   }
 
   function updateNavButtons() {
     backBtn.disabled = cursor <= 0;
     forwardBtn.disabled = cursor >= history.length - 1;
   }
-
-  function setLock(url) {
-    try {
-      urlLock.classList.toggle('secure', new URL(url).protocol === 'https:');
-    } catch {
-      urlLock.classList.remove('secure');
-    }
-  }
-
-  /* ── public surface ────────────────────────────────────────── */
 
   return {
     go,
@@ -613,8 +534,6 @@ export function createMiniBrowser({ db, getMachineId, elements, onStatus, reques
   };
 }
 
-/* ── helpers ─────────────────────────────────────────────────── */
-
 /** Accepts a bare host, a full URL, or a search phrase. */
 export function normaliseUrl(input) {
   const raw = (input || '').trim();
@@ -644,32 +563,18 @@ function resolve(href, baseUrl) {
   }
 }
 
-/**
- * Matches a CSS `url(...)` value, excluding ones already inlined as `data:`.
- * Group 2 is the raw, unquoted URL text; the `\1` backreference keeps a
- * quoted value's closing quote matched to its opener.
- */
+/** A CSS url(...) that isn't data:. Group 2 is the URL; `\1` matches the closing quote. */
 const CSS_URL_RE = /url\(\s*(['"]?)(?!data:)([^'")]+)\1\s*\)/gi;
 
-/**
- * Removes remote fetches from CSS so the page cannot phone home before an
- * async rewrite has had a chance to fetch them through the proxy — used both
- * as the synchronous pass before anything reaches the iframe, and as the
- * fallback when there is no PC to fetch through at all.
- */
+/** Blanks remote url()s in CSS. Used before the async rewrite and when there's no PC. */
 function blankCssUrls(css) {
   if (!css) return '';
   return css.replace(/@import[^;]+;/gi, '').replace(CSS_URL_RE, 'url("")');
 }
 
 /**
- * Nothing in the rendered page may fetch anything by itself. Every image,
- * stylesheet and font it shows was fetched through the PC and inlined as a
- * data: URL; anything that slipped past the rewriter (a media element, an
- * inline style attribute's url(), a form posting straight to the real site)
- * would otherwise go out from *this* device, around the PC and with this
- * device's address on it. Forms are intercepted and replayed through the
- * proxy, so blocking their native submission loses nothing.
+ * CSP that blocks all fetches from the rendered page. Everything it shows was
+ * already inlined as data: URLs, so anything else would leak around the PC.
  */
 function lockdownPolicy(doc) {
   const meta = doc.createElement('meta');
@@ -686,9 +591,8 @@ function lockdownPolicy(doc) {
 }
 
 /**
- * The srcset candidate to fetch. `targetCssWidth` is roughly how wide the
- * image will be drawn; with `best` it returns the smallest candidate that is
- * still sharp at this screen's pixel density, otherwise the smallest outright.
+ * The srcset candidate to fetch. With `best`, the smallest one still sharp at
+ * this screen's density for `targetCssWidth`; otherwise the smallest.
  */
 function pickSrcset(srcset, baseUrl, targetCssWidth, best) {
   const candidates = [];
@@ -709,11 +613,7 @@ function pickSrcset(srcset, baseUrl, targetCssWidth, best) {
   return (same.find((c) => c.value >= target) || same[same.length - 1]).url;
 }
 
-/**
- * Splits a srcset the way the HTML spec does, rather than on every comma: a
- * URL may itself contain commas (image CDNs put them in the path), and only a
- * comma after whitespace or after the descriptor separates candidates.
- */
+/** Splits a srcset per the HTML spec; URLs may contain commas. */
 function parseSrcset(srcset) {
   const out = [];
   let i = 0;
@@ -781,11 +681,9 @@ function escapeAttr(value) {
   return String(value).replace(/["&<>]/g, (ch) =>
     ({ '"': '&quot;', '&': '&amp;', '<': '&lt;', '>': '&gt;' }[ch]));
 }
+
 function cssEscape(value) {
   return String(value).replace(/["\\]/g, '\\$&');
-}
-function hostOf(url) {
-  try { return new URL(url).host; } catch { return url; }
 }
 
 function titleForProxyError(err) {

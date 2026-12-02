@@ -1,11 +1,8 @@
 /**
- * The PC connector's controller.
- *
- * The same code drives the Firebase-hosted page and the desktop app's window;
- * `hostBridge` is the only thing that knows the difference. Its job:
- * register this machine, keep presence fresh, get itself paired to one or
- * more accounts (several Google accounts can share the same PC), and then
- * serve those accounts' proxy requests and sessions.
+ * PC connector controller, shared by the hosted page and the desktop app
+ * (`hostBridge` hides the difference). Registers the machine, keeps presence
+ * fresh, pairs with one or more Google accounts, and serves their requests
+ * and sessions.
  */
 import {
   initFirebase,
@@ -39,29 +36,18 @@ const DEFAULT_SETTINGS = {
   allowInput: true,
   allowProxy: true,
   maxHeight: 1080,
-  // 30 reads as a stutter on a desktop, where the eye is tracking a cursor and
-  // a text caret rather than a moving subject. The encoder only spends bits on
-  // frames that actually changed, so on a mostly-still screen the extra 30 are
-  // close to free.
+  // 30 fps stutters when following a cursor; unchanged frames cost almost nothing.
   frameRate: 60,
-  // 'text' refuses to ever reduce resolution, so the first congestion is paid
-  // for entirely in frame rate — which on ordinary wifi is most of the time,
-  // and reads as a sharp picture that moves in lurches. 'balanced' is the
-  // better default for driving a desktop; 'text' is still there for reading.
+  // 'text' never lowers resolution, so on wifi it stutters. 'balanced' suits desktop use.
   streamMode: 'balanced',
   codec: 'auto',
-  // Browser mode with JavaScript on. The page is rendered offscreen at this
-  // size, so it is both the sharpness and the layout the site sees — 16:10,
-  // matching the shape the viewer's stage expects.
+  // Scripted browser render width (16:10). Sets both sharpness and the layout the site sees.
   scriptedWidth: 1600,
   scriptedHeight: 1000,
-  // 60, not 30: scrolling is most of what anyone does in a browser, and at 30
-  // it reads as judder. Paints only happen when the page changes, so a still
-  // page costs nothing extra.
+  // Scrolling judders at 30; a still page costs nothing extra.
   scriptedFrameRate: 60,
   scriptedQuality: 92,
-  // Bumped when a default changes enough that stores saved under the old one
-  // should be moved onto it once (see boot()).
+  // Bump when a default changes enough to migrate old stores (see boot()).
   settingsRev: 2,
   screenSourceId: null,
   autoLaunch: false,
@@ -81,8 +67,6 @@ const state = {
   pairing: null,
   heartbeat: null,
 };
-
-/* ── logging ─────────────────────────────────────────────────── */
 
 const logHost = $('#log');
 const LOG_LIMIT = 300;
@@ -111,8 +95,6 @@ function renderStats() {
   $('#statErrors').textContent = state.stats.errors.toLocaleString();
 }
 
-/* ── status chrome ───────────────────────────────────────────── */
-
 function setStatus(text, tone = 'idle') {
   $('#statusPill').textContent = text;
   const dot = $('#statusDot');
@@ -120,8 +102,6 @@ function setStatus(text, tone = 'idle') {
   dot.classList.toggle('logo-dot--idle', tone === 'idle');
   hostBridge.reportStatus({ text, tone });
 }
-
-/* ── capabilities panel ──────────────────────────────────────── */
 
 function renderCapabilities() {
   const caps = hostBridge.capabilities;
@@ -187,8 +167,6 @@ function renderCapabilities() {
   $('#browserNotice').hidden = hostBridge.isDesktop;
 }
 
-/* ── pairing panel ───────────────────────────────────────────── */
-
 let countdownTimer = null;
 
 async function enterPairingMode() {
@@ -202,10 +180,8 @@ async function enterPairingMode() {
 }
 
 /**
- * Publishes one code and watches for it to be claimed, writing progress into
- * whatever `codeEl`/`countdownEl` are handed in — the dedicated unpaired
- * panel and the "add another account" modal are the same flow pointed at
- * different DOM.
+ * Publishes a pairing code and waits for it to be claimed. Used by both the
+ * unpaired panel and the "add another account" modal.
  */
 async function runPairingFlow({ codeEl, countdownEl, onPaired, onError }) {
   clearInterval(countdownTimer);
@@ -314,8 +290,6 @@ function openAddAccountModal() {
     }
   });
 }
-
-/* ── paired mode ─────────────────────────────────────────────── */
 
 function enterPairedMode() {
   clearInterval(countdownTimer);
@@ -430,7 +404,54 @@ async function revokeOwner(uid) {
   }
 }
 
-/* ── settings ────────────────────────────────────────────────── */
+/** One switch with its name and a line of explanation. `onChange(next)` may be async. */
+function switchRow({ name, detail, checked, disabled = false, onChange }) {
+  const button = el('button', {
+    class: 'switch',
+    role: 'switch',
+    'aria-checked': String(!!checked),
+    'aria-label': name,
+    disabled,
+  });
+  button.addEventListener('click', async () => {
+    const next = button.getAttribute('aria-checked') !== 'true';
+    button.setAttribute('aria-checked', String(next));
+    await onChange(next);
+  });
+  return el('div', { class: 'toggle-row' },
+    el('div', { class: 'toggle-copy' },
+      el('div', { class: 'toggle-name' }, name),
+      el('div', { class: 'toggle-detail' }, detail),
+    ),
+    button,
+  );
+}
+
+/** Tabs for a modal. All panels are built up front so their state survives switching. */
+function tabbed(panels) {
+  const bar = el('div', { class: 'tabs', role: 'tablist' });
+  const tabs = [];
+  const hosts = panels.map(({ label, content }, index) => {
+    const host = el('div', { class: 'tab-panel', role: 'tabpanel', hidden: index !== 0 }, content);
+    const tab = el('button', {
+      class: `tab${index === 0 ? ' active' : ''}`,
+      type: 'button',
+      role: 'tab',
+      'aria-selected': String(index === 0),
+    }, label);
+    tab.addEventListener('click', () => {
+      tabs.forEach((t, i) => {
+        t.classList.toggle('active', i === index);
+        t.setAttribute('aria-selected', String(i === index));
+        hosts[i].hidden = i !== index;
+      });
+    });
+    tabs.push(tab);
+    bar.append(tab);
+    return host;
+  });
+  return el('div', {}, bar, ...hosts);
+}
 
 async function openSettings() {
   const sources = hostBridge.capabilities.captureSilent
@@ -438,48 +459,49 @@ async function openSettings() {
     : [];
 
   await openModal((close) => {
+    /** A rename saves as soon as the field loses focus, like every other setting here. */
     const nameInput = el('input', { class: 'text-input', value: state.machineName, maxlength: 48 });
+    nameInput.addEventListener('change', async () => {
+      const name = nameInput.value.trim() || 'This PC';
+      nameInput.value = name;
+      if (name === state.machineName) return;
+      state.machineName = name;
+      await update(ref(state.db, paths.machineMeta(state.machineId)), { name });
+      await hostBridge.saveStore({ machineName: name });
+      $('#machineName').textContent = name;
+      log(`renamed to "${name}"`);
+    });
 
-    const toggle = (key, name, detail, enabled = true) => {
-      const button = el('button', {
-        class: 'switch',
-        role: 'switch',
-        'aria-checked': String(!!state.settings[key]),
-        disabled: !enabled,
-      });
-      button.addEventListener('click', () => {
-        state.settings[key] = !state.settings[key];
-        button.setAttribute('aria-checked', String(state.settings[key]));
+    const toggle = (key, name, detail, enabled = true) => switchRow({
+      name, detail, disabled: !enabled, checked: state.settings[key],
+      onChange: (next) => {
+        state.settings[key] = next;
         persistSettings();
         renderCapabilities();
-        if (key === 'allowControl' && !state.settings[key]) {
-          state.control?.endAll('remote control was switched off');
-        }
-        if (key === 'allowScripts' && !state.settings[key]) {
-          state.scripted?.endAll('JavaScript was switched off for Browser mode');
-        }
-      });
-      return el('div', { class: 'toggle-row' },
-        el('div', { class: 'toggle-copy' },
-          el('div', { class: 'toggle-name' }, name),
-          el('div', { class: 'toggle-detail' }, detail),
-        ),
-        button,
-      );
-    };
+        if (key === 'allowControl' && !next) state.control?.endAll('remote control was switched off');
+        if (key === 'allowScripts' && !next) state.scripted?.endAll('JavaScript was switched off for Browser mode');
+      },
+    });
 
-    /** A select bound straight to one setting. `cast` keeps numbers numbers. */
-    const settingSelect = (key, options, cast = (v) => v) => {
+    /** A select bound straight to one setting. `cast` keeps numbers numbers; `after` runs on change. */
+    const settingSelect = (key, options, cast = (v) => v, after = null) => {
       const select = el('select', { class: 'select-input' },
         ...options.map(([value, label]) =>
           el('option', { value, selected: state.settings[key] === value }, label)),
       );
       select.addEventListener('change', () => {
         state.settings[key] = cast(select.value);
+        after?.(state.settings[key]);
         persistSettings();
       });
       return select;
     };
+
+    const field = (label, control, hint) => el('div', { class: 'field' },
+      el('span', { class: 'field-label' }, label),
+      hint ? el('span', { class: 'hint' }, hint) : null,
+      control,
+    );
 
     const quality = settingSelect('maxHeight', [
       [720, '720p · lightest'],
@@ -506,21 +528,12 @@ async function openSettings() {
       ['smooth', 'Prefer smoothness (H.264)'],
     ]);
 
-    // Width alone, with the height derived: every option is 16:10, and letting
-    // the two drift apart only produces a letterboxed picture nobody asked for.
-    const pageSize = el('select', { class: 'select-input' },
-      ...[
-        [1280, '1280 x 800 · lightest'],
-        [1600, '1600 x 1000 · balanced'],
-        [1920, '1920 x 1200 · sharpest'],
-      ].map(([value, label]) =>
-        el('option', { value, selected: state.settings.scriptedWidth === value }, label)),
-    );
-    pageSize.addEventListener('change', () => {
-      state.settings.scriptedWidth = Number(pageSize.value);
-      state.settings.scriptedHeight = Math.round(Number(pageSize.value) / 1.6);
-      persistSettings();
-    });
+    // Width only; height follows from the fixed 16:10 shape.
+    const pageSize = settingSelect('scriptedWidth', [
+      [1280, '1280 x 800 · lightest'],
+      [1600, '1600 x 1000 · balanced'],
+      [1920, '1920 x 1200 · sharpest'],
+    ], Number, (width) => { state.settings.scriptedHeight = Math.round(width / 1.6); });
 
     const pageQuality = settingSelect('scriptedQuality', [
       [80, 'Lighter · softer text'],
@@ -538,10 +551,7 @@ async function openSettings() {
     const display = sources.length
       ? el('select', { class: 'select-input' },
           ...sources.map((source) =>
-            el('option', {
-              value: source.id,
-              selected: state.settings.screenSourceId === source.id,
-            }, source.name)),
+            el('option', { value: source.id, selected: state.settings.screenSourceId === source.id }, source.name)),
         )
       : null;
     display?.addEventListener('change', () => {
@@ -585,121 +595,71 @@ async function openSettings() {
       location.reload();
     });
 
+    const scriptsAvailable = hostBridge.capabilities.scripts;
+
     return el('div', {},
       el('h2', { class: 'modal-title' }, 'Connector settings'),
-      el('p', { class: 'modal-sub' }, 'Applies to this machine only.'),
+      el('p', { class: 'modal-sub' }, 'Applies to this machine only. Changes save as you make them.'),
 
-      el('div', { class: 'field' },
-        el('span', { class: 'field-label' }, 'Name shown on the client'),
-        nameInput,
-      ),
-
-      el('div', { class: 'section-label', style: { marginTop: '18px' } }, 'Permissions'),
-      toggle('allowProxy', 'Serve browser traffic',
-        'Fetch pages the client asks for.', hostBridge.capabilities.proxy),
-      toggle('allowControl', 'Allow remote sessions',
-        'Let the paired account view this screen.', hostBridge.capabilities.capture),
-      toggle('allowInput', 'Allow remote input',
-        'Replay mouse and keyboard. Off means view-only.', hostBridge.capabilities.input),
-
-      el('div', { class: 'section-label', style: { marginTop: '18px' } }, 'Browser mode'),
-      toggle('allowScripts', 'Allow JavaScript in Browser mode',
-        'Opens a real, scripted browser tab on this PC instead of a script-free page render — ' +
-        'full JavaScript and WebSockets, at the cost of it no longer being a lightweight text proxy. ' +
-        'Off by default.', hostBridge.capabilities.scripts),
-      hostBridge.capabilities.scripts
-        ? el('div', {},
-            el('div', { class: 'field' },
-              el('span', { class: 'field-label' }, 'Page size'),
-              pageSize,
-            ),
-            el('div', { class: 'field' },
-              el('span', { class: 'field-label' }, 'Page image quality'),
-              el('span', { class: 'hint' },
-                'How much detail survives the trip from the offscreen tab to the video encoder. ' +
-                'Frames are compressed once here before being encoded again, so anything lost ' +
-                'at this step is lost for good.'),
-              pageQuality,
-            ),
-            el('div', { class: 'field' },
-              el('span', { class: 'field-label' }, 'Page frame rate'),
-              pageFrameRate,
-            ),
-          )
-        : null,
-
-      el('div', { class: 'section-label', style: { marginTop: '18px' } }, 'Screen'),
-      el('div', { class: 'field' },
-        el('span', { class: 'field-label' }, 'Streaming quality'),
-        quality,
-      ),
-      el('div', { class: 'field' },
-        el('span', { class: 'field-label' }, 'Frame rate'),
-        frameRate,
-      ),
-      el('div', { class: 'field' },
-        el('span', { class: 'field-label' }, 'Optimise for'),
-        streamMode,
-      ),
-      el('div', { class: 'field' },
-        el('span', { class: 'field-label' }, 'Video codec'),
-        el('span', { class: 'hint' },
-          'VP9 keeps small text crisp but is encoded in software; H.264 uses the GPU, ' +
-          'so it stays smooth on a busy PC at the cost of some sharpness.'),
-        codec,
-      ),
-      display
-        ? el('div', { class: 'field' },
-            el('span', { class: 'field-label' }, 'Display to share'),
-            display,
-          )
-        : null,
-
-      hostBridge.isDesktop ? autoLaunchRow() : null,
-
-      el('div', { class: 'section-label', style: { marginTop: '18px' } }, 'Danger zone'),
-      Object.keys(state.owners).length ? unpair : el('p', { class: 'hint' }, 'This PC is not paired yet.'),
-      signOutBtn,
+      tabbed([
+        {
+          label: 'General',
+          content: [
+            field('Name shown on the client', nameInput),
+            el('div', { class: 'section-label' }, 'Permissions'),
+            toggle('allowProxy', 'Serve browser traffic',
+              'Fetch pages the client asks for.', hostBridge.capabilities.proxy),
+            toggle('allowControl', 'Allow remote sessions',
+              'Let the paired account view this screen.', hostBridge.capabilities.capture),
+            toggle('allowInput', 'Allow remote input',
+              'Replay mouse and keyboard. Off means view-only.', hostBridge.capabilities.input),
+            hostBridge.isDesktop ? el('div', { class: 'section-label' }, 'Desktop app') : null,
+            hostBridge.isDesktop ? switchRow({
+              name: 'Start with this computer',
+              detail: 'Launch to the tray on sign-in so the PC is always reachable.',
+              checked: state.settings.autoLaunch,
+              onChange: async (next) => {
+                state.settings.autoLaunch = next;
+                await hostBridge.setAutoLaunch(next);
+                persistSettings();
+              },
+            }) : null,
+          ],
+        },
+        {
+          label: 'Streaming',
+          content: [
+            el('div', { class: 'section-label' }, 'Screen'),
+            field('Streaming quality', quality),
+            field('Frame rate', frameRate),
+            field('Optimise for', streamMode),
+            field('Video codec', codec,
+              'VP9 keeps small text crisp but is encoded in software. H.264 uses the GPU and stays smooth on a busy PC.'),
+            display ? field('Display to share', display) : null,
+            el('div', { class: 'section-label' }, 'Browser mode'),
+            toggle('allowScripts', 'Allow JavaScript in Browser mode',
+              'Runs pages in a real browser tab on this PC, with full JavaScript and WebSockets. ' +
+              'Heavier than the default text proxy. Off by default.', scriptsAvailable),
+            scriptsAvailable ? field('Page size', pageSize) : null,
+            scriptsAvailable ? field('Page image quality', pageQuality,
+              'Frames are compressed here before being encoded again, so detail lost at this step is lost for good.') : null,
+            scriptsAvailable ? field('Page frame rate', pageFrameRate) : null,
+          ],
+        },
+        {
+          label: 'Access',
+          content: [
+            Object.keys(state.owners).length ? unpair : el('p', { class: 'hint' }, 'This PC is not paired yet.'),
+            signOutBtn,
+          ],
+        },
+      ]),
 
       el('div', { class: 'modal-footer' },
-        el('button', { class: 'btn btn--ghost', onClick: () => close(false) }, 'Close'),
-        el('button', {
-          class: 'btn btn--primary',
-          onClick: async () => {
-            const name = nameInput.value.trim() || 'This PC';
-            if (name !== state.machineName) {
-              state.machineName = name;
-              await update(ref(state.db, paths.machineMeta(state.machineId)), { name });
-              await hostBridge.saveStore({ machineName: name });
-              $('#machineName').textContent = name;
-              log(`renamed to "${name}"`);
-            }
-            close(true);
-          },
-        }, 'Save'),
+        el('button', { class: 'btn btn--primary', onClick: () => close(true) }, 'Done'),
       ),
     );
-  }, { width: '560px' });
-}
-
-function autoLaunchRow() {
-  const button = el('button', { class: 'switch', role: 'switch', 'aria-checked': String(state.settings.autoLaunch) });
-  button.addEventListener('click', async () => {
-    state.settings.autoLaunch = !state.settings.autoLaunch;
-    button.setAttribute('aria-checked', String(state.settings.autoLaunch));
-    await hostBridge.setAutoLaunch(state.settings.autoLaunch);
-    persistSettings();
-  });
-  return el('div', {},
-    el('div', { class: 'section-label', style: { marginTop: '18px' } }, 'Desktop app'),
-    el('div', { class: 'toggle-row' },
-      el('div', { class: 'toggle-copy' },
-        el('div', { class: 'toggle-name' }, 'Start with this computer'),
-        el('div', { class: 'toggle-detail' }, 'Launch to the tray on sign-in so the PC is always reachable.'),
-      ),
-      button,
-    ),
-  );
+  }, { width: '600px' });
 }
 
 function persistSettings() {
@@ -731,20 +691,21 @@ async function unpairSelf() {
   }
 }
 
-/* ── registration & presence ─────────────────────────────────── */
-
-async function registerMachine() {
+async function registerMachine(attempt = 0) {
+  // Each retry mints a new id; give up after three rather than loop if the rules refuse all of them.
+  if (attempt >= 3) {
+    throw new Error('the database refused to register this machine — check that the rules are deployed and you signed in with Google');
+  }
   const uid = state.auth.currentUser.uid;
   const machineRef = ref(state.db, paths.machine(state.machineId));
   const snapshot = await get(machineRef).catch(() => null);
 
   if (snapshot?.exists() && snapshot.val().deviceUid && snapshot.val().deviceUid !== uid) {
-    // The stored machine id belongs to a device account we have lost — start
-    // over rather than fighting the rules on every write.
+    // The stored id belongs to a lost device account; start over.
     log('this machine id belongs to another device account, re-registering', 'warn');
     state.machineId = generateMachineId();
     await hostBridge.saveStore({ machineId: state.machineId });
-    return registerMachine();
+    return registerMachine(attempt + 1);
   }
 
   if (!snapshot?.exists()) {
@@ -760,17 +721,12 @@ async function registerMachine() {
       });
       log('registered this machine');
     } catch (err) {
-      // A read denied by the rules looks identical to "does not exist yet"
-      // from here — the get() above cannot tell "brand new id" from "this id
-      // belongs to a different identity" (e.g. a stale id from before
-      // Google-only auth, whose deviceUid can never sign in again). If the
-      // create-write also fails, it is the latter: the node really does
-      // exist server-side, just not under this identity. Stop fighting the
-      // rules for a name that is not ours and mint a fresh one instead.
+      // A rules-denied read looks like "doesn't exist", so a failed create
+      // means the id belongs to another identity (e.g. pre-Google-auth). Mint a new one.
       log(`could not claim machine id ${state.machineId} (${err.code || err.message}) — it belongs to a different identity, generating a new one`, 'warn');
       state.machineId = generateMachineId();
       await hostBridge.saveStore({ machineId: state.machineId });
-      return registerMachine();
+      return registerMachine(attempt + 1);
     }
   } else {
     await update(ref(state.db, paths.machineMeta(state.machineId)), {
@@ -802,13 +758,7 @@ async function startPresence() {
   });
 }
 
-/* ── sign-in gate ────────────────────────────────────────────── */
-
-/**
- * There is no anonymous fallback any more, and `signInWithPopup` needs a
- * genuine user gesture — so boot stalls here, showing a button, until
- * somebody actually clicks it.
- */
+/** signInWithPopup needs a user gesture, so boot waits on a button. */
 function signInGate() {
   $('#bootSpinner').hidden = true;
   $('#bootLabel').hidden = true;
@@ -835,8 +785,6 @@ function signInGate() {
   });
 }
 
-/* ── boot ────────────────────────────────────────────────────── */
-
 async function main() {
   document.body.dataset.shell = hostBridge.isDesktop ? 'desktop' : 'browser';
   $('#shellBadge').textContent = hostBridge.isDesktop
@@ -861,15 +809,9 @@ async function main() {
   $('#bootLabel').textContent = 'Checking sign-in…';
   let restored = await waitForAuth(state.auth);
 
-  // Firebase reads its stored session once, moments after the page loads, and
-  // never looks again. On the first start after an installer has replaced a
-  // running copy of the app that read lands while the browser storage layer is
-  // still coming up, so it returns nothing even though the session is on disk
-  // — and the connector then waits at a Google prompt on a machine nobody is
-  // sitting at, which is exactly when a PC needs to come back by itself.
-  // Re-running the read a few seconds later is what actually recovers it; a
-  // reload is the only way to make Firebase do that. Bounded, and only on the
-  // desktop host, so a genuinely signed-out PC still ends up at the prompt.
+  // After an in-place update Firebase can read its stored session before
+  // storage is ready and find nothing. A bounded reload (desktop only) recovers
+  // it; a PC that is really signed out still lands on the prompt.
   if (!restored && hostBridge.isDesktop) {
     let attempt = 0;
     try { attempt = Number(sessionStorage.getItem('proxvocx.authRetries') || '0'); } catch { attempt = 99; }
@@ -890,16 +832,11 @@ async function main() {
   state.machineId = store.machineId || generateMachineId();
   state.machineName = store.machineName || (await hostBridge.defaultName());
   state.settings = { ...DEFAULT_SETTINGS, ...(store.settings || {}) };
-  // A frame rate saved before this release was never chosen by anyone — there
-  // was no control for it, so every store holds the old 30 default and would
-  // otherwise pin the stream to it forever. `streamMode` only exists from the
-  // same release, so its absence is what dates the store.
+  // Stores without `streamMode` predate the frame-rate control, so their 30 fps was never chosen.
   if (store.settings && !store.settings.streamMode) {
     state.settings.frameRate = DEFAULT_SETTINGS.frameRate;
   }
-  // Every store before rev 2 holds the old 30 fps scripted default, because
-  // settings are saved whole. Move those onto 60 once; anything else was a
-  // real choice and is left alone, and so is a 30 chosen after this.
+  // Pre-rev-2 stores hold the old 30 fps scripted default; move them to 60 once.
   if (store.settings && !(store.settings.settingsRev >= 2)) {
     if (state.settings.scriptedFrameRate === 30) state.settings.scriptedFrameRate = DEFAULT_SETTINGS.scriptedFrameRate;
     state.settings.settingsRev = DEFAULT_SETTINGS.settingsRev;
@@ -917,21 +854,17 @@ async function main() {
   $('#boot').hidden = true;
   log(`connector up as ${state.machineName}`, 'good');
 
-  // Ownership drives the whole UI: nobody paired shows a code, at least one
-  // owner starts work. The set can change shape after that too — adding or
-  // revoking an account — without ever leaving paired mode.
-  //
-  // Which mode we are in is tracked explicitly rather than inferred from
-  // "did the owner set just become non-empty": registerMachine() has already
-  // populated state.owners by the time this subscribes, so on an
-  // already-paired PC that transition never happens. That left the connector
-  // silently half-started — the paired cards stayed hidden, the status pill
-  // stayed on "Connecting…", and startControlHost() (which lives in
-  // enterPairedMode) never ran, so client sessions were never answered.
+  // No owners shows a pairing code; any owner starts work. Track the mode
+  // explicitly: registerMachine() has already filled state.owners before this
+  // subscribes, so there may never be an empty→non-empty transition.
   let uiMode = null;
   onValue(ref(state.db, paths.owners(state.machineId)), (snapshot) => {
     const owners = snapshot.val() || {};
     state.owners = owners;
+    // Revocation ends that account's open sessions immediately.
+    state.control?.endUnowned(owners);
+    state.scripted?.endUnowned(owners);
+    state.fetchHost?.endUnowned(owners);
 
     if (Object.keys(owners).length === 0) {
       if (uiMode !== 'pairing') { uiMode = 'pairing'; enterPairingMode(); }

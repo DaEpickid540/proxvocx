@@ -1,10 +1,8 @@
-/* ============================================================
-   proxvocx — client app (Browser mode + PC Control mode)
-   ============================================================ */
+/* Client app: Browser mode and PC Control mode. */
 
 body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
 
-/* ── MACHINE PILL ────────────────────────────────────────────── */
+/* Machine pill */
 .machine-pill {
   display: inline-flex;
   align-items: center;
@@ -48,14 +46,13 @@ body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; 
   text-transform: uppercase;
 }
 
-/* ── MODE PANES ──────────────────────────────────────────────── */
+/* Mode panes */
 .pane { flex: 1; min-height: 0; display: none; flex-direction: column; }
 .pane.active { display: flex; }
 
-/* ── BROWSER MODE ────────────────────────────────────────────── */
+/* Browser mode */
 
-/* Tabs (native engine). The active tab takes the omnibar's colour so the two
-   read as one piece, the way a desktop browser's do. */
+/* Tabs (native engine). The active tab matches the omnibar so they read as one piece. */
 .tab-strip {
   display: flex;
   align-items: flex-end;
@@ -228,11 +225,7 @@ body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; 
   position: relative;
   background: var(--bg-inset);
 }
-/* Fullscreen paints the element's own background behind the picture, and
-   `--bg-inset` is a near-black grey that reads as washed-out letterboxing
-   next to real black. The scripted video already sits on #000; matching it
-   here means the bars that a stubborn aspect ratio still leaves are at least
-   the same colour as the frame around them. */
+/* Black letterboxing in fullscreen, matching the scripted video. */
 .browser-stage:fullscreen { background: #000; }
 .browser-stage:-webkit-full-screen { background: #000; }
 .browser-frame {
@@ -335,7 +328,7 @@ body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; 
 }
 .quick-link:hover { border-color: var(--accent); color: var(--accent); }
 
-/* ── PC CONTROL MODE ─────────────────────────────────────────── */
+/* PC Control mode */
 .control-stage {
   flex: 1;
   min-height: 0;
@@ -352,28 +345,15 @@ body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; 
   display: block;
   outline: none;
 }
-/* The remote screen's own cursor is already part of the video image — a
-   second, local arrow floating on top of it is redundant at best, and wrong
-   whenever the host has hidden its own cursor (games do this and draw a
-   crosshair instead), since then the local arrow is the only one left and it
-   isn't where the game thinks the pointer is. */
+/* The remote cursor is already in the video; a local one would be redundant or wrong (e.g. games). */
 .control-stage[data-state="live"] .control-video { cursor: none; }
 .control-stage[data-state="connecting"] .control-video,
 .control-stage[data-state="idle"] .control-video { display: none; }
 
-/* Fixed height, and it never wraps.
- *
- * `flex-wrap: wrap` here was a live layout bug rather than a cosmetic choice.
- * The stage above is `flex: 1`, so the toolbar's height sets the video's
- * height — and the toolbar's contents change size while you are using it: the
- * latency readout goes from "not connected" to "24 ms · 60 fps", the display
- * picker appears once the PC's monitors are known. On a narrow screen — a
- * Chromebook, which is exactly where this gets used — those changes were
- * enough to push the row over the wrap threshold and back. Each wrap resized
- * the video, which moved the picture under a stationary pointer, which the
- * next pointermove mapped to a different place on the remote screen: the PC's
- * cursor jerked up or down on its own. Scrolling the row is the honest answer
- * to "too many controls for the width".
+/*
+ * Fixed height, never wraps: the toolbar's height sets the video's, so a wrap
+ * would resize the picture under the pointer and make the remote cursor jump.
+ * Overflow scrolls instead.
  */
 .control-toolbar {
   flex-shrink: 0;
@@ -399,8 +379,7 @@ body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; 
   align-items: center;
   justify-content: flex-end;
   gap: 5px;
-  /* Reserved so the text growing from "not connected" to "24 ms · 60 fps"
-     cannot push the row wider — see the note on the toolbar above. */
+  /* Reserved so the changing readout can't widen the row. */
   min-width: 124px;
   white-space: nowrap;
 }
@@ -421,18 +400,12 @@ body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; 
   border: 2px solid var(--accent);
   pointer-events: none;
 }
-/* ...but not in fullscreen. There the ring sits on the outermost two pixels of
-   the picture itself and reads as a border the remote screen does not have,
-   and it is answering a question nobody is asking: when the stage IS the whole
-   display there is nowhere else for keystrokes to be going. The "Press Esc to
-   release" hint still says so in words. Two rules, not a selector list, because
-   one unrecognised pseudo-class would drop the whole list. */
+/* No ring in fullscreen, where it would look like part of the picture. Separate
+   rules because an unsupported pseudo-class would drop a whole selector list. */
 .control-stage:fullscreen.captured::after { content: none; }
 .control-stage:-webkit-full-screen.captured::after { content: none; }
-/* ── on-screen keys ──────────────────────────────────────────── */
-/* Absolutely positioned over the picture on purpose: a panel that pushed the
-   toolbar taller would resize the video and move the remote cursor, which is
-   the same failure the toolbar rules above exist to prevent. */
+/* On-screen keys */
+/* Overlays the picture so opening it doesn't resize the video. */
 .key-pad {
   position: absolute;
   left: 12px;
@@ -476,7 +449,7 @@ body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; 
 }
 .key-cap:hover { border-color: var(--accent); color: var(--accent); }
 .key-cap:active { background: var(--accent); color: #000; }
-/* ── key remap modal ─────────────────────────────────────────── */
+/* Key remap modal */
 .remap-list { display: flex; flex-direction: column; gap: 6px; }
 .remap-row,
 .remap-new {
@@ -500,13 +473,10 @@ body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; 
 .remap-capture.active { border-color: var(--accent); color: var(--accent); }
 .remap-presets { display: flex; flex-wrap: wrap; gap: 6px; }
 
-/* The pad occupies the strip the hint sits in; the hint's job is done by then
-   anyway, since taking a key from the pad is not how you'd lose the keyboard. */
+/* The pad takes the hint's place. */
 .control-stage.keys-open .capture-hint { display: none; }
 
-/* Under Pointer Lock the real cursor is hidden by the browser anyway, but the
-   stage keeps drawing its own over the video — two cursors, one of which does
-   not move. Hide ours and let the remote one be the only pointer on screen. */
+/* Under Pointer Lock, hide the local cursor so only the remote one shows. */
 .control-stage.mouse-locked,
 .control-stage.mouse-locked video { cursor: none; }
 
@@ -525,7 +495,7 @@ body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; 
   transition: opacity var(--tr);
 }
 
-/* ── SERVER PICKER ───────────────────────────────────────────── */
+/* Server picker */
 .machine-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 6px; }
 
 .machine-row {

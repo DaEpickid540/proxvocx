@@ -1,6 +1,4 @@
-/* ============================================================
-   proxvocx — root portal (choose PC site or Client site)
-   ============================================================ */
+/* Root portal: choose the PC or client app. */
 
 .portal-page {
   min-height: 100dvh;
@@ -166,7 +164,7 @@
 }
 .footer-sep { margin: 0 6px; opacity: 0.5; }
 
-/* ── SIGN-IN MODAL (client role) ─────────────────────────────── */
+/* Sign-in modal (client role) */
 .auth-methods { display: flex; flex-direction: column; gap: 10px; }
 .auth-divider {
   display: flex;

@@ -1,9 +1,6 @@
 /**
- * Client half of the proxy: drops a request under the machine's `requests`
- * node and waits for the connector to answer under `responses`.
- *
- * Responses are deleted the moment they are read — they carry whole page
- * bodies, and leaving them behind would both leak content and burn quota.
+ * Proxy, client side: writes a request under `requests` and waits for the
+ * answer under `responses`, deleting it once read (bodies are large).
  */
 import { ref, push, set, remove, onValue, serverTimestamp } from './firebase.js';
 import { paths } from './paths.js';

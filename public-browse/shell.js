@@ -1,28 +1,15 @@
 /**
- * The browse-origin shell: hosts Scramjet for the proxvocx client.
+ * Browse-origin shell that hosts Scramjet for the proxvocx client.
  *
- * This page lives on its own origin on purpose. Pages proxied by Scramjet run
- * their JavaScript on the origin that hosts it, and proxy rewriting is not a
- * security boundary. The proxvocx client's origin holds the Firebase sign-in
- * that can take control of your PC; this one holds nothing at all — no
- * sign-in, no Firebase, no credentials — so a hostile page that escapes the
- * rewriter here finds nothing worth having.
+ * It runs on its own origin with no sign-in or credentials, because proxied
+ * pages execute here and rewriting is not a security boundary. It has no
+ * network either: the parent hands over a MessagePort and every request goes
+ * through it to the PC.
  *
- * It has no network of its own either. The parent (the proxvocx client, on
- * the other origin) hands it a MessagePort at start-up; every request and
- * WebSocket Scramjet makes is sent down that port, and the parent carries it
- * over its direct WebRTC lane to the PC, which makes the real request.
- *
- * It keeps the tabs, too. Every tab is its own Scramjet frame in this one
- * page, so they all share the one port, service worker and bare-mux
- * connection. That is also what makes pages that open new windows work: a
- * real popup from here would open as a top-level tab on the browse origin,
- * which the browser keeps in a different storage partition from this
- * embedded one — no service worker, no port, no way to reach the PC. So
- * window.open, target="_blank" links and forms, and modifier-clicks all open
- * a sibling tab in this page instead, with window.opener, postMessage,
- * window.close() and popup.closed wired up the way a sign-in popup (OAuth)
- * expects them to be.
+ * All tabs are Scramjet frames in this page, sharing the port and service
+ * worker. A real popup would land in a different storage partition with no
+ * way to reach the PC, so window.open, target="_blank" and modifier-clicks
+ * open a sibling tab here instead, with opener/close wired up for OAuth flows.
  *
  * Port protocol (this page ↔ parent):
  *   parent → shell  {t:'go', url} {t:'back'} {t:'forward'} {t:'reload'}
@@ -47,13 +34,27 @@ let nextId = 1;
 const pendingFetches = new Map(); // id -> { resolve, reject }
 const sockets = new Map();        // id -> { onopen, onmessage, onclose, onerror }
 
-/* ── handshake: wait for the parent's port ─────────────────────── */
+/**
+ * Whether `origin` may drive this shell. The port holder sees every request,
+ * so on the standard layout (`<site>-browse.web.app` next to `<site>.web.app`)
+ * only that client or a local dev server is accepted. Other layouts are
+ * allowed unchecked.
+ */
+function trustedParent(origin) {
+  let parent;
+  try { parent = new URL(origin); } catch { return false; }
+  if (/^(localhost|127\.0\.0\.1|\[::1\])$/.test(parent.hostname)) return true;
+  const hosted = /^(.+)-browse\.(web\.app|firebaseapp\.com)$/i.exec(location.hostname);
+  if (!hosted) return true;
+  return parent.protocol === 'https:'
+    && (parent.host === `${hosted[1]}.web.app` || parent.host === `${hosted[1]}.firebaseapp.com`);
+}
 
 const portReady = new Promise((resolve) => {
   window.addEventListener('message', function onInit(event) {
-    // Only the frame that embeds us may hand over the port. Anything else
-    // posting here (a proxied page included) is ignored.
+    // Only the embedding frame may hand over the port.
     if (event.source !== window.parent || event.data?.type !== HANDSHAKE_INIT || !event.ports?.[0]) return;
+    if (!trustedParent(event.origin)) return;
     window.removeEventListener('message', onInit);
     port = event.ports[0];
     port.onmessage = onParentMessage;
@@ -67,15 +68,7 @@ if (window.parent === window) {
   window.parent.postMessage({ type: HANDSHAKE_READY, v: 1 }, '*');
 }
 
-/* ── the transport bare-mux calls for every request and socket ──── */
-
-/**
- * Scramjet consults the Public Suffix List (a ~335 KB file) for its cookie
- * rules, and with many requests in flight each one fetched it again rather
- * than waiting for the first — well over a hundred copies on one GitHub page,
- * tens of megabytes of the PC's upload spent on the same file. It changes a
- * few times a month; one copy per shell is plenty.
- */
+/** Cached once per shell: Scramjet otherwise refetches this ~335 KB list for every request. */
 const PSL_URL = 'https://publicsuffix.org/list/public_suffix_list.dat';
 let pslResponse = null;
 
@@ -177,8 +170,6 @@ function onParentMessage(event) {
   }
 }
 
-/* ── Scramjet ──────────────────────────────────────────────────── */
-
 const PREFIX = '/scramjet/';
 const FRAME_ALLOW = 'fullscreen; autoplay; clipboard-read; clipboard-write; encrypted-media; picture-in-picture';
 
@@ -193,14 +184,9 @@ function start() {
     const { ScramjetController } = $scramjetLoadController();
     scramjet = new ScramjetController({
       prefix: PREFIX,
-      // Scramjet's default codec is plain encode/decodeURIComponent, which
-      // re-encodes a URL that is *already* a proxied one. Some sites (GitHub,
-      // anything using Turbo) hand history.replaceState a location Scramjet
-      // failed to unproxy, and every such call then nested the address one
-      // level deeper — the URL bar filled with /scramjet/http%3A…%253A… and a
-      // reload fetched the wrong page. Unwrapping first makes encoding
-      // idempotent. These functions are serialised into the worker and every
-      // proxied page, so they must stay self-contained.
+      // Unwrap already-proxied URLs before encoding, so encoding is idempotent
+      // (some sites pass history.replaceState a proxied URL). These functions
+      // are serialised into the worker and pages, so keep them self-contained.
       codec: {
         encode: (url) => {
           if (!url) return url;
@@ -263,8 +249,6 @@ async function navigate(action) {
   }
 }
 
-/* ── tabs ──────────────────────────────────────────────────────── */
-
 /** Enough for real use; a page stuck opening windows in a loop stops here. */
 const MAX_TABS = 24;
 /** Titles change after load (single-page apps, unread counts) with no event to hear it by. */
@@ -276,11 +260,8 @@ const POPUP_GAP_MS = 800;
  * Tab = { id, frame (ScramjetFrame), el (its iframe), url, title, loading,
  *         opener (WindowProxy | null), closable, returnTo (tab id | null) }
  *
- * `closable` is whether the page may close the tab itself with
- * window.close() — true for anything the page opened, as in a real browser,
- * and false for tabs the person opened. `returnTo` is the tab that opened it,
- * which gets the focus back when it closes: a sign-in popup finishing drops
- * you back on the site that asked for it.
+ * `closable`: the page may window.close() it (true for tabs a page opened).
+ * `returnTo`: the tab that gets focus back when this one closes.
  */
 const tabs = new Map();
 const order = [];
@@ -305,8 +286,7 @@ function createTab({
   }
   const frame = scramjet.createFrame();
   const el = frame.frame;
-  // createFrame names the frame at random; Scramjet needs *a* name to find
-  // the tab's top, and a page that opened a named window needs *that* name.
+  // Scramjet needs a frame name, and a named window.open needs that exact name.
   if (name) el.name = name;
   el.className = 'page';
   el.hidden = true;
@@ -329,8 +309,7 @@ function createTab({
     tab.loading = false;
     try { tab.url = frame.url.toString(); } catch { /* not a proxied page (yet) */ }
     readTitle(tab);
-    // A document that reused its window (a popup's first page) never fires
-    // contextInit; the hooks are still in place, but its links need listeners.
+  // A popup's first document reuses its window and never fires contextInit.
     hookWindow(tab, el.contentWindow);
     changed();
   });
@@ -377,8 +356,7 @@ function closeTab(id) {
   const index = order.indexOf(id);
   tabs.delete(id);
   order.splice(index, 1);
-  // Removing the frame discards its window, so an opener polling
-  // `popup.closed` sees true from here on.
+  // Removing the frame makes `popup.closed` true for the opener.
   tab.el.remove();
   if (activeId === id) {
     activeId = null;
@@ -441,13 +419,9 @@ function report() {
   lastLoading = loading;
 }
 
-/* ── new windows, from inside the pages ────────────────────────── */
-
 /**
- * Hook one window in a tab: the tab's own top window or any frame inside it.
- * Runs from Scramjet's contextInit — after Scramjet has hooked the window
- * and before any of the page's own scripts — so even an inline script that
- * talks to window.opener straight away finds it.
+ * Hooks a tab's top window or a frame inside it. Runs from Scramjet's
+ * contextInit, before any page script, so window.opener is ready immediately.
  */
 function hookWindow(tab, win) {
   let client;
@@ -465,9 +439,7 @@ function hookWindow(tab, win) {
     const doc = win.document;
     if (doc && !doc[LISTENING]) {
       Object.defineProperty(doc, LISTENING, { value: true });
-      // Bubble phase on the document: the page's own handlers have run by
-      // then, so a link the page already handled (defaultPrevented) is left
-      // alone, and the default action has not happened yet.
+      // Bubble phase, so links the page already handled are left alone.
       doc.addEventListener('click', (event) => onLinkClick(tab, win, event));
       doc.addEventListener('auxclick', (event) => onLinkClick(tab, win, event));
       doc.addEventListener('submit', (event) => onFormSubmit(tab, win, event));
@@ -489,10 +461,8 @@ function defineOpener(tab, win) {
 }
 
 /**
- * window.open, layered over Scramjet's own hook (which rewrites the URL and
- * then opens a real, useless, top-level window). Targets Scramjet already
- * handles — _self, _parent, _top, a frame inside the page — pass through to
- * it untouched; everything else becomes a tab here.
+ * window.open on top of Scramjet's hook. Targets Scramjet handles (_self,
+ * _parent, _top, inner frames) pass through; anything else opens a tab here.
  */
 function interceptOpen(tab, win, client) {
   client.RawProxy(win, 'open', {
@@ -541,12 +511,8 @@ function interceptOpen(tab, win, client) {
 }
 
 /**
- * Hand a new tab's window to the page that opened it the way Scramjet hands
- * back a real popup: hooked already, so that `popup.location = …` or
- * `popup.document.write(…)` straight after window.open stays proxied instead
- * of reaching the real site from this device. The window is still the tab's
- * initial about:blank; its first real page is same-origin, so the browser
- * keeps the same window object for it, hooks and opener included.
+ * Returns the new tab's window to the opener already hooked, so writing to
+ * `popup.location` or `popup.document` right after window.open stays proxied.
  */
 function adopt(tab, openerClient) {
   const win = tab.el.contentWindow;
@@ -568,11 +534,7 @@ function interceptClose(tab, win, client) {
   });
 }
 
-/**
- * Links that would open a new window: target="_blank" (or a name no frame
- * has), and ctrl/cmd/shift/middle clicks on any link. Left alone, each would
- * open a real browser tab on the browse origin that cannot reach the PC.
- */
+/** Links that would open a new window (target="_blank", modifier or middle clicks) open a tab here. */
 function onLinkClick(tab, win, event) {
   if (event.defaultPrevented) return;
   const middle = event.type === 'auxclick' && event.button === 1;
@@ -623,10 +585,8 @@ function onLinkClick(tab, win, event) {
 }
 
 /**
- * A form posting to a new window. Its body cannot be replayed from here, so
- * rather than open the tab ourselves the form is pointed at a fresh tab by
- * name: the browser reads a form's target only after this event, and a name
- * lookup reaches sibling tabs because they share this page.
+ * A form posting to a new window. Its body can't be replayed, so the form is
+ * retargeted at a new tab by name; sibling tabs share this page, so it resolves.
  */
 function onFormSubmit(tab, win, event) {
   if (event.defaultPrevented) return;
@@ -663,8 +623,6 @@ function onFormSubmit(tab, win, event) {
     else holder.setAttribute(attr, before);
   }, 0);
 }
-
-/* ── helpers ───────────────────────────────────────────────────── */
 
 function isSelfTarget(lower) {
   return lower === '_self' || lower === '_parent' || lower === '_top' || lower === '_unfencedtop';

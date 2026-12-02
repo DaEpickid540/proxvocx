@@ -1,12 +1,7 @@
 /**
- * Client app shell.
- *
- * Owns the account, the list of paired PCs, which one is selected, and which
- * of the two modes is on screen. Browser mode and PC Control mode are separate
- * modules that get handed the selected machine.
- *
- * The server picker is the gate: nothing loads until a PC is chosen, and it
- * comes back by itself if the chosen PC drops offline.
+ * Client app shell: the account, paired PCs, the selected PC, and which mode
+ * (Browser or PC Control) is showing. Nothing loads until a PC is picked, and
+ * the picker reopens if that PC goes offline.
  */
 import {
   initFirebase,
@@ -37,9 +32,8 @@ const LAST_MODE_KEY = 'proxvocx.mode';
 const ENGINE_KEY = 'proxvocx.engine';
 
 /**
- * Browser mode's three engines. `native` runs the real page in this browser
- * through Scramjet (full JavaScript, native quality); `safe` renders a
- * script-free rewrite; `pctab` streams a real tab running on the PC.
+ * Browser mode engines: `native` runs the page here through Scramjet, `safe`
+ * renders a script-free rewrite, `pctab` streams a real tab on the PC.
  */
 const ENGINES = {
   native: 'Native (full sites)',
@@ -85,10 +79,8 @@ function activeBrowser() {
 }
 
 /**
- * The engine that can actually run, given what was picked: the native engine
- * needs a browse site and a connector new enough to serve it; the PC tab
- * needs the PC to allow scripts. Anything unavailable falls back to `safe`,
- * which works against any connector.
+ * The engine that can run: native needs a browse site and a recent enough
+ * connector, pctab needs the PC to allow scripts. Otherwise `safe`.
  */
 function pickEngine() {
   const entry = state.selected ? state.machines.get(state.selected) : null;
@@ -111,21 +103,12 @@ function renderEnginePicker() {
   picker.value = state.activeEngine || state.enginePref;
 }
 
-/**
- * Browser mode has two entirely different engines sharing one screen: the
- * script-free DOM rewriter (client-browser.js) and a real, scripted browser
- * tab on the PC (client-scripted-browser.js). Which one is live depends on
- * the selected machine's own "Allow JavaScript" setting, surfaced as
- * presence.capabilities.scripts — never assumed, always read fresh, since a
- * PC's setting can change mid-session.
- */
+/** Starts the engine for the current PC, re-read each time since its settings can change. */
 function syncBrowserEngine() {
   const entry = state.selected ? state.machines.get(state.selected) : null;
   const engine = pickEngine();
 
-  // The fast lane (fetch-tunnel.js) carries both the native and the safe
-  // engine, and is opened as soon as either is on screen so the first page
-  // is fast too. The PC-tab engine carries its own connection.
+  // Open the fast lane as soon as native or safe is showing. pctab has its own connection.
   if (state.mode === 'browser' && engine !== 'pctab' && fresh(entry?.presence)) {
     state.browserTransport?.warm(state.selected);
   } else if (engine === 'pctab') {
@@ -133,9 +116,7 @@ function syncBrowserEngine() {
   }
 
   if (engine !== state.activeEngine) {
-    // Swapping engines tears down whichever one was live — they never run
-    // at once, and the one going idle has no business holding a session, a
-    // socket or a proxy fetch open in the background.
+    // Only one engine runs at a time; the old one releases its session and sockets.
     state.browser?.reset();
     state.scriptedBrowser?.reset();
     state.nativeBrowser?.reset();
@@ -143,8 +124,7 @@ function syncBrowserEngine() {
     state.activeEngine = engine;
     $('#browserFrame').hidden = engine !== 'safe';
     $('#browserVideo').hidden = engine !== 'pctab';
-    // Tabs are the native engine's: each is a page running in this browser.
-    // The other two engines have one page each (the PC tab's is on the PC).
+    // Only the native engine has tabs.
     const strip = $('#tabStrip');
     if (strip) strip.hidden = engine !== 'native';
   }
@@ -168,10 +148,7 @@ function chooseEngine(engine) {
   if (current && state.activeEngine !== before) activeBrowser().go(current);
 }
 
-/**
- * The native engine could not run against this PC. Say why once, fall back
- * to the safe engine for this PC, and open the page there instead.
- */
+/** Native engine can't run on this PC: explain once and fall back to safe. */
 function nativeUnavailable(reason, url) {
   const why = {
     unreachable: 'A direct connection to the PC could not be opened (some networks need a TURN relay). Using the safe engine instead.',
@@ -199,8 +176,6 @@ function noScriptsModal(machineName) {
     ),
   );
 }
-
-/* ── machine list ────────────────────────────────────────────── */
 
 function watchMachines() {
   onValue(ref(state.db, paths.userMachines(state.uid)), (snapshot) => {
@@ -242,7 +217,12 @@ function watchPresence(machineId) {
       openPicker({ reason: 'offline' });
     }
     if (state.selected === machineId) syncBrowserEngine();
-  }, () => { /* denied means unpaired on the PC side; the list watch handles it */ });
+  }, () => {
+    /* denied means unpaired on the PC side; the list watch handles it. The SDK
+       has cancelled this listener, so forget it — otherwise a later re-pair
+       of the same PC would never get a live presence watch again. */
+    if (state.presenceWatchers.get(machineId) === stop) state.presenceWatchers.delete(machineId);
+  });
   state.presenceWatchers.set(machineId, stop);
 }
 
@@ -277,8 +257,6 @@ function renderMachinePill() {
   dot.classList.toggle('online', online);
   dot.classList.toggle('offline', !!entry && !online);
 }
-
-/* ── server picker ───────────────────────────────────────────── */
 
 async function openPicker({ reason = 'manual' } = {}) {
   if (state.pickerOpen) return;
@@ -435,8 +413,6 @@ function iconSvg(path) {
   return svg;
 }
 
-/* ── modes ───────────────────────────────────────────────────── */
-
 function setMode(mode) {
   state.mode = mode;
   try { localStorage.setItem(LAST_MODE_KEY, mode); } catch { /* private mode */ }
@@ -453,29 +429,13 @@ function setMode(mode) {
   if (mode === 'browser') syncBrowserEngine();
 }
 
-/**
- * The last state the control viewer reported, kept so the Stream modal can be
- * built from current values at the moment it opens rather than from whatever
- * the toolbar happened to be showing.
- */
+/** Last state from the control viewer, so the Stream modal opens with current values. */
 let lastControlState = {};
 
-/**
- * Frame-rate stops offered by the slider. The protocol accepts 1–240, and
- * `bitrateFor()` scales the encoder ceiling with the rate — 144fps at 1080p
- * asks for ~18 Mbps, still under the 25 Mbps cap it clamps to.
- *
- * Whether the PC can actually deliver the top of this range is a separate
- * question from whether it will accept the number: the capture, the encoder
- * and the link all have to keep up, and the host reports back what it settled
- * on rather than what it was asked for.
- */
+/** Frame-rate slider stops. The host reports back what it actually achieved. */
 const FPS_STOPS = [15, 30, 60, 90, 120, 144];
 
-/**
- * Heights the viewer can ask the PC to send at. The PC never upscales, so a
- * choice above what it captures simply sends what it captures.
- */
+/** Heights the viewer can request. The PC never upscales. */
 const RESOLUTIONS = [
   [0, 'Full — whatever the PC captures'],
   [1080, '1080p'],
@@ -493,18 +453,9 @@ const LIMITS = {
 };
 
 /**
- * The Stream settings modal: monitor, frame rate, and what the picture is
- * tuned for. These were three dropdowns crowded into the toolbar, where two of
- * the three were dead weight against a browser-hosted connector with nothing
- * on screen to say why.
- *
- * Everything applies to the live session the moment it changes — there is no
- * apply step, and Done only closes the box.
- *
- * Only the desktop app can re-capture silently, so a browser-hosted connector
- * reports no monitors at all. Monitor and frame rate both go through that same
- * re-capture, so both are gated on it and the box says so. Picture tuning only
- * touches the encoder on the existing track, so it works either way.
+ * Stream settings: monitor, frame rate, and picture tuning. Changes apply
+ * immediately. Monitor and frame rate need a silent re-capture, which only
+ * the desktop app can do; picture tuning works on any connector.
  */
 function openStreamModal() {
   const {
@@ -514,15 +465,10 @@ function openStreamModal() {
   const canRecapture = sources.length > 0;
 
   return openModal((close) => {
-    /* ── monitor ── */
     const monitor = el('select', { class: 'select-input' });
     if (canRecapture) {
       monitor.replaceChildren(...sources.map((source) => el('option', { value: source.id }, source.name)));
-      // The entry already displayed fires no change event when picked, so the
-      // picker has to open on the monitor actually being captured — otherwise
-      // the one you want is the one you cannot choose. Guarded on the id still
-      // being in this host's list: ids are per-machine, and a stale one would
-      // silently fall back to the host's first screen.
+      // Select the monitor being captured, if this host still lists it.
       if (activeSourceId && sources.some((source) => source.id === activeSourceId)) {
         monitor.value = activeSourceId;
       }
@@ -532,7 +478,6 @@ function openStreamModal() {
       monitor.disabled = true;
     }
 
-    /* ── frame rate ── */
     const startFps = Number(frameRate) || 60;
     const startIndex = FPS_STOPS.reduce(
       (best, stop, i) => (Math.abs(stop - startFps) < Math.abs(FPS_STOPS[best] - startFps) ? i : best),
@@ -547,16 +492,13 @@ function openStreamModal() {
       step: '1',
       value: String(startIndex),
     });
-    // The readout follows the thumb, but the change only goes to the PC on
-    // release: every frame-rate change re-captures the screen over there, so
-    // sending one per pixel of travel would thrash the capture pipeline.
+      // Send on release only: each change re-captures the screen on the PC.
     fps.addEventListener('input', () => {
       fpsValue.textContent = `${FPS_STOPS[Number(fps.value)]} fps`;
     });
     fps.addEventListener('change', () => state.control.setFrameRate(FPS_STOPS[Number(fps.value)]));
     fps.disabled = !canRecapture;
 
-    /* ── picture tuning ── */
     const mode = el('select', { class: 'select-input' },
       el('option', { value: 'text' }, 'Sharp text — best for reading, editors, browsing'),
       el('option', { value: 'balanced' }, 'Balanced — sharp when it can be, smooth when it can’t'),
@@ -565,13 +507,11 @@ function openStreamModal() {
     if (streamMode) mode.value = streamMode;
     mode.addEventListener('change', (event) => state.control.setStreamMode(event.target.value));
 
-    /* ── resolution ── */
     const res = el('select', { class: 'select-input' },
       ...RESOLUTIONS.map(([value, label]) => el('option', { value: String(value) }, label)));
     res.value = String(resolution || 0);
     res.addEventListener('change', (event) => state.control.setResolution(Number(event.target.value)));
 
-    /* ── smoothing ── */
     const smooth = el('select', { class: 'select-input' },
       ...Object.entries(SMOOTHING).map(([value, { label }]) => el('option', { value }, label)));
     if (smoothing) smooth.value = smoothing;
@@ -619,10 +559,7 @@ function openStreamModal() {
   }, { width: '420px' });
 }
 
-/**
- * The key remap editor. Rules live in this browser (see key-remap.js) and
- * apply to the live session the moment they are saved.
- */
+/** Key remap editor. Rules are stored in this browser (key-remap.js) and apply immediately. */
 function openRemapModal() {
   let map = loadRemap();
   let stopListening = null;
@@ -656,7 +593,6 @@ function openRemapModal() {
         )));
     }
 
-    /* ── new rule ── */
     let fromCode = null;
     const fromBtn = el('button', { class: 'btn btn--ghost btn--sm remap-capture' }, 'Press to pick a key');
     fromBtn.addEventListener('click', () => {
@@ -664,8 +600,7 @@ function openRemapModal() {
       fromBtn.textContent = 'Press the key to remap…';
       fromBtn.classList.add('active');
       const onKey = (event) => {
-        // Capture phase on the window, and stopped here, so neither the
-        // modal (which closes on Escape) nor the page sees the key.
+        // Captured on the window so neither the modal nor the page sees the key.
         event.preventDefault();
         event.stopImmediatePropagation();
         stopListening();
@@ -742,17 +677,8 @@ function openRemapModal() {
 }
 
 /**
- * Keys a Chromebook does not physically have, or that ChromeOS keeps for
- * itself before the page ever sees them.
- *
- * The function row is the obvious gap — a Chromebook has back/forward/reload
- * and brightness where F1–F12 live, and those top-row keys are handled by
- * ChromeOS itself and never reach a web page. But the ones that actually
- * strand people are Search/Launcher (the page sees `MetaLeft` go down, then
- * ChromeOS opens its launcher and the release is delivered somewhere else)
- * and the chords the browser keeps, like Alt+Tab. Sending those as a single
- * synthesised tap sidesteps the local keyboard entirely: nothing is held on
- * this side, so nothing can be stranded held on the PC.
+ * Keys a Chromebook lacks (the F-row) or that ChromeOS/the browser keep
+ * (Search, Alt+Tab). Sent as a single tap so nothing is held on this side.
  */
 const KEY_PAD = [
   ['Function row', [
@@ -786,8 +712,7 @@ function buildKeyPad() {
     nodes.push(el('div', { class: 'key-pad-label' }, label));
     nodes.push(el('div', { class: 'key-pad-group' }, ...keys.map(([caption, code, keyName, mods]) => {
       const cap = el('button', { class: 'key-cap', title: caption }, caption);
-      // `mousedown`, not `click`: a click would move focus to the button and
-      // the video would lose the keyboard capture the key is meant to reach.
+      // mousedown, not click, so the video keeps keyboard focus.
       cap.addEventListener('mousedown', (event) => {
         event.preventDefault();
         state.control?.sendKeyTap(code, keyName, mods || {});
@@ -806,8 +731,6 @@ function toggleKeyPad(force) {
   $('#controlKeysBtn').classList.toggle('active', open);
   $('#controlStage').classList.toggle('keys-open', open);
 }
-
-/* ── account ─────────────────────────────────────────────────── */
 
 function openAccount() {
   const user = state.auth.currentUser;
@@ -835,8 +758,6 @@ function openAccount() {
   );
 }
 
-/* ── boot ────────────────────────────────────────────────────── */
-
 async function main() {
   let firebase;
   try {
@@ -850,13 +771,8 @@ async function main() {
   state.auth = firebase.auth;
   await usePersistentAuth(state.auth);
 
-  // Firebase's local persistence survives reloads by design, which is right
-  // for the PC (it should never need re-auth just to reboot) but wrong here —
-  // landing on this page should always mean a Google prompt was just shown,
-  // not a silently resumed session. `?fresh=1` is the one-time signal the
-  // portal attaches right after that prompt; anything else (a reload, a
-  // bookmark, a stale tab) signs out whatever Firebase restores and bounces
-  // back for a fresh one.
+  // Require a fresh Google sign-in: the portal adds `?fresh=1` right after the
+  // prompt, and anything else (reload, bookmark) signs out and goes back.
   const url = new URL(location.href);
   const arrivedFresh = url.searchParams.get('fresh') === '1';
   if (arrivedFresh) {
@@ -932,8 +848,7 @@ async function main() {
     onUnavailable: nativeUnavailable,
     onNotice: (message) => toast(message, 'info', 6000),
   });
-  // Null-guarded: a browser holding a cached index.html from before tabs
-  // must still boot against this script.
+  // Optional chaining here and below: a cached older index.html may lack these elements.
   $('#tabNew')?.addEventListener('click', () => state.nativeBrowser.newTab());
   $('#browserEngine')?.replaceChildren(...Object.entries(ENGINES).map(([value, label]) =>
     el('option', { value }, label)));
@@ -978,8 +893,6 @@ async function main() {
       connectBtn: $('#connectControlBtn'),
       hint: $('#captureHint'),
     },
-    // The PC refusing or failing a capture change used to be visible only in
-    // the connector's own log, on the other machine.
     onNotice: (message) => toast(`The PC could not apply that: ${message}`, 'danger', 7000),
     onState: ({
       connected, status, rtt, fps, canInput,
@@ -992,13 +905,8 @@ async function main() {
       $('#controlKeysBtn').disabled = !connected || !canInput;
       if (!connected || !canInput) toggleKeyPad(false);
 
-      // Every lookup here is null-guarded on purpose. onState runs inside
-      // connect(), so a TypeError on one missing button does not just skip a
-      // label — it aborts the rest of the connect sequence, bindInput()
-      // included. The session still reaches 'connected' at both ends and then
-      // accepts no input at all, which is a miserable thing to debug. A
-      // browser holding a cached index.html against freshly deployed JS is
-      // enough to cause it, and that is not in this page's gift to prevent.
+      // Null-guarded: onState runs inside connect(), and a throw here would
+      // abort the connect sequence before input is bound.
       const lockBtn = $('#controlLockBtn');
       if (lockBtn) {
         lockBtn.disabled = !connected || !canInput;
@@ -1006,8 +914,7 @@ async function main() {
         lockBtn.textContent = mouseLocked ? 'Mouse locked' : 'Lock mouse';
         lockBtn.classList.toggle('btn--active', !!mouseLocked);
       }
-      // Frame rate, stream mode and monitor are capture settings, not input,
-      // so they stay available on a view-only session.
+      // Capture settings, not input, so available in view-only sessions too.
       lastControlState = {
         connected, sources, activeSourceId, frameRate, streamMode, resolution, smoothing,
       };
@@ -1021,8 +928,7 @@ async function main() {
         return;
       }
       const bits = [];
-      // `classList.add('')` throws, so an unknown RTT must add nothing at all
-      // rather than an empty class — the throw used to abort this whole update.
+      // classList.add('') throws, so an unknown RTT adds no class.
       let health = rtt == null ? null : rtt < 60 ? 'good' : rtt < 150 ? 'fair' : 'poor';
       if (rtt != null) bits.push(`${rtt} ms`);
       if (fps) bits.push(`${fps} fps`);
@@ -1054,7 +960,9 @@ async function main() {
   $('#browserFullscreen').addEventListener('click', () => {
     const stage = $('#browserStage');
     if (document.fullscreenElement) document.exitFullscreen();
-    else stage.requestFullscreen?.().catch(() => toast('Fullscreen was refused', 'danger'));
+    // iPhone Safari has no element fullscreen at all; say so instead of doing nothing.
+    else if (!stage.requestFullscreen) toast('This browser does not allow fullscreen here', 'info');
+    else stage.requestFullscreen().catch(() => toast('Fullscreen was refused', 'danger'));
   });
 
   $('#connectControlBtn').addEventListener('click', () => state.control.connect());
@@ -1066,11 +974,7 @@ async function main() {
   });
   $('#controlStreamBtn')?.addEventListener('click', () => openStreamModal());
 
-  // Pointer Lock is what turns cursor positions into raw motion. Without it a
-  // game that captures the mouse only ever sees the cursor walk to the edge of
-  // the screen and stop, which reads as the view refusing to turn past about a
-  // half-turn. The lock has to start from a real click — browsers refuse it
-  // otherwise — so it is a button rather than something applied on connect.
+  // Pointer Lock gives games raw mouse motion. It must start from a user click.
   $('#controlLockBtn')?.addEventListener('click', () => {
     if (state.control.mouseLocked) state.control.unlockMouse();
     else state.control.lockMouse();
@@ -1081,7 +985,9 @@ async function main() {
   $('#controlFullscreen').addEventListener('click', () => {
     const stage = $('#controlStage');
     if (document.fullscreenElement) document.exitFullscreen();
-    else stage.requestFullscreen?.().catch(() => toast('Fullscreen was refused', 'danger'));
+    // iPhone Safari has no element fullscreen at all; say so instead of doing nothing.
+    else if (!stage.requestFullscreen) toast('This browser does not allow fullscreen here', 'info');
+    else stage.requestFullscreen().catch(() => toast('Fullscreen was refused', 'danger'));
   });
 
   $('#quickLinks').replaceChildren(...QUICK_LINKS.map(([label, url]) => {
@@ -1094,9 +1000,7 @@ async function main() {
   watchMachines();
   const initial = await get(ref(state.db, paths.userMachines(state.uid))).catch(() => null);
   initial?.forEach((child) => {
-    // Merged, not replaced: the live watch above may already have filled in
-    // this PC's presence, and dropping it made an online PC read as offline —
-    // and raised the "went offline" picker at boot — until its next heartbeat.
+    // Merge so presence already received from the live watch isn't lost.
     state.machines.set(child.key, { ...state.machines.get(child.key), ...child.val(), id: child.key });
     watchPresence(child.key);
   });

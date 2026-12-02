@@ -1,14 +1,11 @@
 /**
- * Binary framing for the Browser-mode fast lane (pc-fetch.js / fetch-tunnel.js).
- *
- * Control messages on the lane are JSON strings. Bytes — request and response
- * bodies, binary WebSocket messages — travel as binary messages instead, so
- * nothing is base64'd and nothing is re-encoded as text:
+ * Binary framing for the Browser-mode fast lane. Control messages are JSON;
+ * bodies and binary WebSocket messages are sent as binary frames:
  *
  *   [ u32 id (big-endian) ][ u8 kind ][ payload … ]
  *
- * A body larger than one frame is split into several, sent in order on the
- * ordered channel, with the count announced in the JSON message before them.
+ * Large bodies are split into several frames, with the count announced in the
+ * preceding JSON message.
  */
 
 export const FRAME = {

@@ -1,16 +1,7 @@
 /**
- * Serves the packaged `public/` tree on http://localhost.
- *
- * The PC page is loaded over http://localhost rather than file:// or
- * 127.0.0.1 for two reasons: Firebase's authorised-domains list contains the
- * literal string `localhost` out of the box — `127.0.0.1` is a *different*
- * domain as far as that check is concerned, even though it is the same
- * loopback interface, and gets `auth/unauthorized-domain` rejected. `file://`
- * origins are opaque, which breaks auth persistence and the Web Crypto calls
- * the pairing code generator relies on.
- *
- * It also means the desktop app works with no Firebase Hosting deploy at all —
- * hosting is only needed for the client side.
+ * Serves the packaged `public/` tree on http://localhost. Firebase authorises
+ * `localhost` by default (not 127.0.0.1), and file:// breaks auth persistence
+ * and Web Crypto. Also means the desktop app works without a Hosting deploy.
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -73,11 +64,6 @@ export function startStaticServer(rootDir, { host = 'localhost', port = 0 } = {}
   });
 }
 
-/**
- * `public/` relative to *this file's own* location (desktop/bridge/), not the
- * caller's — a caller-supplied `import.meta.url` is one level shallower for
- * anything in desktop/ directly, and silently walking past the repo root
- * turns every request into a 404 instead of an obvious error.
- */
+/** `public/` resolved from this file's location, not the caller's. */
 export const packagedPublicDir = () =>
   path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'public');

@@ -1,14 +1,7 @@
 /**
- * WebSockets for the native Browser-mode engine, opened by the PC.
- *
- * A page running under the native engine in the viewer's browser opens its
- * sockets through here: the viewer relays the request over the fast lane,
- * and this opens the real connection from the PC — with the page's own
- * Origin, cookies and subprotocols, which a browser-side WebSocket in the
- * connector page could not set — and relays traffic both ways.
- *
- * `ws` is loaded lazily, so a build without it still starts; sites simply
- * find their sockets refused.
+ * WebSockets for the native Browser-mode engine, opened from the PC with the
+ * page's Origin, cookies and subprotocols. `ws` loads lazily, so without it
+ * sockets are simply refused.
  */
 import { assertPublicHost, parseTargetUrl, UrlRejectedError } from './safe-url.js';
 

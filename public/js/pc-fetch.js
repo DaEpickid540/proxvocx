@@ -1,26 +1,11 @@
 /**
- * Browser mode's fast lane, PC side.
+ * Browser mode's fast lane, PC side: a WebRTC data channel (no media) that
+ * carries requests and responses directly, instead of four database hops per
+ * resource. The database is only used for the handshake. The pc-proxy.js
+ * queue remains as the fallback while connecting or when WebRTC can't connect.
  *
- * The script-free mini browser used to reach the PC only through the database:
- * every request — the page, and then each image and stylesheet on it — was a
- * write under `requests`, a wait for this connector to notice it, a write of
- * the whole body (base64 for anything binary) under `responses`, and a wait
- * for the client to notice *that*. Four database hops per resource, four at a
- * time, capped at half a megabyte. A page with sixty images was sixty of those.
- *
- * A 'fetch' session is a WebRTC peer connection with no media at all, just one
- * data channel, and requests and responses go straight down it: one hop each
- * way, directly between the two machines, as many in flight as the PC is
- * willing to run, and no size cap worth the name. The database is still only
- * the handshake, exactly as it is for PC Control.
- *
- * The request queue in pc-proxy.js stays: it is what the client uses while
- * this channel is still connecting, or when it cannot connect at all (a
- * network that needs a TURN relay, an older connector, rules not yet deployed).
- *
- * The same channel also carries the native engine's traffic (Scramjet, in
- * the viewer's browser): requests exactly as a browser would send them, with
- * binary bodies both ways, and WebSockets opened from the PC.
+ * The channel carries both the safe engine and the native (Scramjet) engine,
+ * including binary bodies and WebSockets opened from the PC.
  *
  * Wire format on the channel (label FETCH_CHANNEL). JSON unless noted; binary
  * frames are described in lane-frames.js.
@@ -44,13 +29,14 @@
  *     client → PC   {"t":"cancel","id"}                     drop it if not started
  *     PC → client   {"t":"err","id","error","code"}
  *
- * What this PC supports is announced in the offer (`features`), so a newer
- * viewer knows not to try the native engine against an older connector.
+ * Supported features are listed in the offer (`features`).
  */
-import { ref, set, update, remove, onValue, onChildAdded, onChildRemoved, get } from './firebase.js';
+import { ref, set, update, remove } from './firebase.js';
 import { paths } from './paths.js';
-import { iceServers, attachIce, SESSION_MAX_AGE_MS } from './signaling.js';
+import { iceServers, attachIce } from './signaling.js';
 import { FRAME, encodeFrame, decodeFrame, splitBytes, joinParts } from './lane-frames.js';
+import { short } from './pc-proxy.js';
+import { watchSessions, isOwner, acceptAnswer, endUnownedSessions, CONNECT_TIMEOUT_MS } from './session-host.js';
 
 export const FETCH_CHANNEL = 'fetch';
 
@@ -71,31 +57,14 @@ const BUFFER_LOW = 1 * 1024 * 1024;
 
 export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings }) {
   const active = new Map();
-  let stopped = false;
 
-  sweepStaleSessions(db, machineId).catch(() => {});
+  const sessions = watchSessions({
+    db, machineId, active, log, accept, teardown,
+    matches: (session) => session.mode === 'fetch',
+    label: 'fetch channel',
+  });
 
-  const sessionsRef = ref(db, paths.sessions(machineId));
-
-  const stopAdded = onChildAdded(sessionsRef, async (snapshot) => {
-    if (stopped) return;
-    const sessionId = snapshot.key;
-    const session = snapshot.val();
-    if (!session || session.mode !== 'fetch' || active.has(sessionId)) return;
-    if (session.state && session.state !== 'requesting') return;
-
-    try {
-      await accept(sessionId, session);
-    } catch (err) {
-      log?.(`fetch channel ${sessionId.slice(0, 6)} failed: ${err.message}`, 'error');
-      await remove(ref(db, paths.session(machineId, sessionId))).catch(() => {});
-    }
-  }, (err) => log?.(`fetch session listener failed: ${err.message}`, 'error'));
-
-  const stopRemoved = onChildRemoved(sessionsRef, (snapshot) => teardown(snapshot.key));
-
-  // Socket events for every session arrive on one listener; the id carries
-  // the session they belong to ("sessionId:socketId").
+  // One listener for all sessions; event ids are "sessionId:socketId".
   const stopWsEvents = bridge.onWsEvent?.((event) => {
     const cut = String(event.id).lastIndexOf(':');
     const entry = active.get(String(event.id).slice(0, cut));
@@ -114,13 +83,11 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
   async function accept(sessionId, session) {
     const settings = getSettings?.() || {};
 
-    const ownerSnap = await get(ref(db, paths.owner(machineId, session.clientUid)));
-    if (ownerSnap.val() !== true) {
+    if (!(await isOwner(db, machineId, session.clientUid))) {
       await remove(ref(db, paths.session(machineId, sessionId)));
       return;
     }
-    // Refused rather than ignored, so the client falls back to the database
-    // lane straight away — which will then give the real reason.
+    // Refuse so the client falls back to the database lane, which reports the reason.
     if (settings.allowProxy === false || !bridge.capabilities.proxy) {
       await update(ref(db, paths.session(machineId, sessionId)), {
         state: 'refused',
@@ -128,6 +95,7 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
       });
       return;
     }
+    if (sessions.isCancelled(sessionId)) return;
 
     const pc = new RTCPeerConnection({ iceServers: iceServers(settings.turn) });
     const channel = pc.createDataChannel(FETCH_CHANNEL, { ordered: true });
@@ -136,7 +104,7 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
     const detachIce = attachIce(db, machineId, sessionId, pc, 'host');
 
     const entry = {
-      sessionId, pc, channel, detachIce,
+      sessionId, pc, channel, detachIce, clientUid: session.clientUid,
       queue: [], inFlight: 0, cancelled: new Set(),
       /** Native-engine requests still waiting for their body frames. */
       uploads: new Map(),
@@ -149,9 +117,14 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
       if (['failed', 'closed', 'disconnected'].includes(pc.connectionState)) teardown(sessionId);
       else if (pc.connectionState === 'connected') log?.('browser fast lane connected', 'good');
     });
+    entry.connectTimer = setTimeout(() => {
+      if (pc.connectionState !== 'connected') teardown(sessionId);
+    }, CONNECT_TIMEOUT_MS);
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
+    // Torn down meanwhile: writing the offer now would recreate the row.
+    if (active.get(sessionId) !== entry) return;
     await set(ref(db, paths.sessionOffer(machineId, sessionId)), {
       type: offer.type,
       sdp: offer.sdp,
@@ -161,22 +134,18 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
       },
     });
     await update(ref(db, paths.session(machineId, sessionId)), { state: 'offered' });
+    if (active.get(sessionId) !== entry) return;
 
-    entry.stopAnswer = onValue(ref(db, paths.sessionAnswer(machineId, sessionId)), async (snap) => {
-      const answer = snap.val();
-      if (!answer?.sdp || pc.signalingState === 'stable') return;
-      entry.stopAnswer?.();
-      try {
-        await pc.setRemoteDescription(new RTCSessionDescription(answer));
-      } catch (err) {
-        log?.(`fetch channel: could not accept the answer: ${err.message}`, 'error');
-        teardown(sessionId);
-      }
+    entry.stopAnswer = acceptAnswer(db, machineId, sessionId, pc, {
+      log,
+      onFail: () => teardown(sessionId),
     });
   }
 
   function onMessage(entry, raw) {
     if (raw instanceof ArrayBuffer) {
+      // Shorter than the 5-byte frame header: DataView would throw on it.
+      if (raw.byteLength < 5) return;
       onFrame(entry, decodeFrame(raw));
       return;
     }
@@ -303,8 +272,7 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
   }
 
   async function handle(entry, job) {
-    // Checked per request, not per session: switching browser traffic off on
-    // the PC has to stop a channel that is already open, too.
+    // Checked per request so turning proxying off also stops open channels.
     if (getSettings?.().allowProxy === false) {
       return reply(entry, { t: 'err', id: job.id, error: 'The PC is not serving browser traffic.', code: 'ERR_REFUSED' });
     }
@@ -342,13 +310,8 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
   const reply = (entry, message) => sendRaw(entry, JSON.stringify(message));
 
   /**
-   * Sends, waiting for the channel to drain first if it is backed up.
-   *
-   * Every send for a session goes through one chain, so nothing overtakes
-   * anything sent before it. Waiting per call was not enough: a message sent
-   * while an earlier one waited for the buffer to drop below the high mark
-   * could find it already below, go straight out, and land first — which,
-   * for body frames or a socket's messages, is corruption.
+   * Sends in order, waiting for the buffer to drain when backed up. All sends
+   * go through one chain so nothing overtakes an earlier message.
    */
   function sendRaw(entry, data) {
     entry.sendChain = (entry.sendChain || Promise.resolve()).then(() => sendNow(entry, data));
@@ -381,6 +344,7 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
     const entry = active.get(sessionId);
     if (!entry) return;
     active.delete(sessionId);
+    clearTimeout(entry.connectTimer);
     entry.queue.length = 0;
     entry.uploads.clear();
     for (const id of entry.sockets) bridge.wsClose(`${sessionId}:${id}`, 1001, '');
@@ -394,37 +358,17 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
 
   return {
     stop() {
-      stopped = true;
-      stopAdded();
-      stopRemoved();
+      sessions.stop();
       stopWsEvents();
       for (const id of Array.from(active.keys())) teardown(id);
     },
+    endUnowned(owners) {
+      endUnownedSessions(active, owners, teardown);
+    },
   };
-}
-
-async function sweepStaleSessions(db, machineId) {
-  const snapshot = await get(ref(db, paths.sessions(machineId)));
-  const now = Date.now();
-  const dead = [];
-  snapshot.forEach((child) => {
-    if (child.val()?.mode !== 'fetch') return;
-    if (now - (Number(child.val()?.createdAt) || 0) > SESSION_MAX_AGE_MS) dead.push(child.key);
-  });
-  await Promise.all(dead.map((id) => remove(ref(db, paths.session(machineId, id)))));
 }
 
 /** Electron wraps errors from main as "Error invoking remote method 'x': Error: …". */
 function cleanIpcError(err) {
   return String(err?.message || err).replace(/^Error invoking remote method '[^']+': (\w*Error: )?/, '');
-}
-
-function short(url) {
-  try {
-    const parsed = new URL(url);
-    const path = parsed.pathname.length > 28 ? `${parsed.pathname.slice(0, 27)}…` : parsed.pathname;
-    return `${parsed.host}${path}`;
-  } catch {
-    return String(url).slice(0, 48);
-  }
 }

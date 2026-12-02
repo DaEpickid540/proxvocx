@@ -56,7 +56,9 @@
         // The owner enqueues; the PC (covered by the grant above) drains.
         "requests": {
           "$requestId": {
-            ".write": "auth != null && root.child('machines/' + $machineId + '/owners/' + auth.uid).val() === true",
+            // Create or delete only: a client never edits a queued request,
+            // so one account cannot rewrite another's while it is in flight.
+            ".write": "auth != null && root.child('machines/' + $machineId + '/owners/' + auth.uid).val() === true && (!data.exists() || !newData.exists())",
             ".validate": "newData.hasChildren(['url', 'createdAt'])",
             "url": {
               ".validate": "newData.isString() && newData.val().length <= 2048 && newData.val().matches(/^https?:\\/\\//i)"
@@ -89,9 +91,16 @@
         // with JavaScript turned on) and carries that starting URL along;
         // 'fetch' is a media-less data channel that carries script-free
         // Browser mode's requests directly instead of through requests/.
+        //
+        // A session belongs to the account that opened it: it can only be
+        // created under the writer's own uid, and only that account may
+        // answer it, add viewer ICE to it or close it. Without this any
+        // co-owner could answer (and so take over) another account's live
+        // session, and the PC's owner check on clientUid would be checking a
+        // field anyone could forge.
         "sessions": {
           "$sessionId": {
-            ".write": "auth != null && root.child('machines/' + $machineId + '/owners/' + auth.uid).val() === true",
+            ".write": "auth != null && root.child('machines/' + $machineId + '/owners/' + auth.uid).val() === true && (data.child('clientUid').val() === auth.uid || (!data.exists() && (!newData.exists() || newData.child('clientUid').val() === auth.uid)))",
             "clientUid": { ".validate": "newData.isString()" },
             "mode":      { ".validate": "newData.val() === 'control' || newData.val() === 'scripted' || newData.val() === 'fetch'" },
             "url":       { ".validate": "newData.isString() && newData.val().length <= 2048 && newData.val().matches(/^https?:\\/\\//i)" },
@@ -162,6 +171,55 @@
         },
 
         "$other": { ".validate": false }
+      }
+    },
+
+    // ── deathbounce phone pad ───────────────────────────────────────────
+    // WebRTC handshake only; inputs go peer to peer. The game (host) posts
+    // an offer under a 5-char code; one phone stamps an answer once. Codes
+    // can't be listed, expire in <= 15 min, and expired ones may be reused.
+    // Anonymous sign-in is enough here; nothing above trusts it.
+    "deathbounce": {
+      "pairs": {
+        "$code": {
+          ".read": "auth != null",
+          ".write": "auth != null && (!data.exists() || data.child('hostUid').val() === auth.uid || data.child('expiresAt').val() < now) && (!newData.exists() || newData.child('hostUid').val() === auth.uid)",
+          ".validate": "newData.hasChildren(['hostUid', 'offer', 'expiresAt']) && $code.matches(/^[A-HJKMNP-Z2-9]{5}$/)",
+
+          "hostUid":   { ".validate": "newData.isString() && newData.val() === auth.uid" },
+          "offer":     { ".validate": "newData.isString() && newData.val().length <= 8000" },
+          "expiresAt": { ".validate": "newData.isNumber() && newData.val() <= now + 900000" },
+
+          "answer": {
+            ".write": "auth != null && !data.exists() && data.parent().child('expiresAt').val() > now",
+            ".validate": "newData.isString() && newData.val().length <= 8000"
+          },
+
+          "$other": { ".validate": false }
+        }
+      },
+
+      "relay": {
+        "$code": {
+          ".read": "auth != null",
+          ".write": "auth != null && (!data.exists() || data.child('hostUid').val() === auth.uid || data.child('expiresAt').val() < now) && (!newData.exists() || newData.child('hostUid').val() === auth.uid)",
+          ".validate": "newData.hasChildren(['hostUid', 'expiresAt']) && $code.matches(/^[A-HJKMNP-Z2-9]{5}$/)",
+
+          "hostUid":   { ".validate": "newData.isString() && newData.val() === auth.uid" },
+          "expiresAt": { ".validate": "newData.isNumber() && newData.val() <= now + 900000" },
+          "prompt":    { ".validate": "newData.isString() && newData.val().length <= 8000" },
+
+          "pad": {
+            ".write": "auth != null && data.parent().child('hostUid').exists()",
+            ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 255"
+          },
+          "choice": {
+            ".write": "auth != null && data.parent().child('hostUid').exists()",
+            ".validate": "newData.isString() && newData.val().length <= 16"
+          },
+
+          "$other": { ".validate": false }
+        }
       }
     },
 

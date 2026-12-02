@@ -8,8 +8,7 @@ const FORBIDDEN_REQUEST_HEADERS = new Set([
   'proxy-authorization', 'proxy-connection', 'cookie',
 ]);
 
-// Response headers worth keeping. Everything else is dropped so the payload
-// written to Firebase stays small and free of hop-by-hop noise.
+// Response headers to keep; the rest are dropped to keep the Firebase payload small.
 const KEPT_RESPONSE_HEADERS = [
   'content-type', 'content-length', 'content-language', 'content-encoding',
   'etag', 'last-modified', 'cache-control', 'date', 'location', 'server',

@@ -1,7 +1,4 @@
-/* ============================================================
-   proxvocx — shared design system
-   Tokens and primitives follow the BookWare app design system.
-   ============================================================ */
+/* Shared design system (tokens and primitives follow the BookWare design system). */
 
 :root {
   color-scheme: dark;
@@ -63,7 +60,7 @@ html[data-theme="light"] {
   --text-3:   #8a8a9a;
 }
 
-/* ── RESET ───────────────────────────────────────────────────── */
+/* Reset */
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 html { scroll-behavior: smooth; }
@@ -84,7 +81,7 @@ a:hover { text-decoration: underline; }
 [hidden] { display: none !important; }
 option { background: var(--bg-inset); color: var(--text); }
 
-/* ── LOGO ────────────────────────────────────────────────────── */
+/* Logo */
 .logo { display: inline-flex; align-items: center; gap: 10px; }
 .logo-dot {
   width: 10px;
@@ -110,7 +107,7 @@ option { background: var(--bg-inset); color: var(--text); }
   letter-spacing: 0.04em;
 }
 
-/* ── BUTTONS ─────────────────────────────────────────────────── */
+/* Buttons */
 .btn {
   display: inline-flex;
   align-items: center;
@@ -136,9 +133,7 @@ option { background: var(--bg-inset); color: var(--text); }
 
 .btn--ghost { background: none; border-color: var(--border); color: var(--text-3); }
 .btn--ghost:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
-/* A ghost button that is currently *on* — a mode the page is in, not an action
-   waiting to be taken, so it holds the accent instead of only borrowing it on
-   hover. */
+/* A ghost button showing an active mode, so it keeps the accent. */
 .btn--active:not(:disabled) { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
 
 .btn--danger { background: var(--danger-bg); border-color: var(--danger-border); color: var(--danger); }
@@ -156,7 +151,7 @@ option { background: var(--bg-inset); color: var(--text); }
 .btn--full { width: 100%; }
 .btn--icon { padding: 0; width: 34px; min-height: 34px; border-radius: var(--r-sm); }
 
-/* ── INPUTS ──────────────────────────────────────────────────── */
+/* Inputs */
 .text-input {
   background: var(--bg-inset);
   border: 1px solid var(--border);
@@ -199,8 +194,7 @@ option { background: var(--bg-inset); color: var(--text); }
   color: var(--text-3);
   font-weight: 600;
 }
-/* Label on the left, live value on the right — for a control that reads out a
-   number the label alone cannot carry, like the frame-rate slider. */
+/* Label on the left, live value on the right (e.g. the frame-rate slider). */
 .field-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .field-value { font-size: 0.78rem; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .field-note {
@@ -210,7 +204,7 @@ option { background: var(--bg-inset); color: var(--text); }
   margin: -4px 0 14px;
 }
 
-/* ── RANGE ───────────────────────────────────────────────────── */
+/* Range */
 .range-input {
   -webkit-appearance: none;
   appearance: none;
@@ -253,7 +247,7 @@ option { background: var(--bg-inset); color: var(--text); }
 .range-input:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 3px var(--accent-border); }
 .range-input:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 3px var(--accent-border); }
 
-/* ── SEGMENTED CONTROL ───────────────────────────────────────── */
+/* Segmented control */
 .segmented {
   display: inline-flex;
   border: 1px solid var(--border);
@@ -275,7 +269,7 @@ option { background: var(--bg-inset); color: var(--text); }
 .segmented-opt:hover { color: var(--text); }
 .segmented-opt.active { background: var(--accent); color: #fff; }
 
-/* ── BADGES ──────────────────────────────────────────────────── */
+/* Badges */
 .badge {
   display: inline-flex;
   align-items: center;
@@ -298,7 +292,7 @@ option { background: var(--bg-inset); color: var(--text); }
 .badge--warn    { background: var(--warning-bg); color: var(--warning); border: 1px solid rgba(243,156,18,0.24); }
 .badge--info    { background: var(--info-bg);    color: var(--info);   border: 1px solid rgba(52,152,219,0.24); }
 
-/* ── CARDS / SECTIONS ────────────────────────────────────────── */
+/* Cards / sections */
 .card {
   background: var(--bg-card);
   border: 1px solid var(--border);
@@ -321,7 +315,7 @@ option { background: var(--bg-inset); color: var(--text); }
   padding: 28px 16px;
 }
 
-/* ── MODAL ───────────────────────────────────────────────────── */
+/* Modal */
 .modal {
   position: fixed;
   inset: 0;
@@ -393,7 +387,7 @@ option { background: var(--bg-inset); color: var(--text); }
   border-top: 1px solid var(--border);
 }
 
-/* ── TOASTS ──────────────────────────────────────────────────── */
+/* Toasts */
 .toast-container {
   position: fixed;
   bottom: 20px;
@@ -427,7 +421,7 @@ option { background: var(--bg-inset); color: var(--text); }
   to   { opacity: 1; transform: translateX(0); }
 }
 
-/* ── SPINNER / BOOT OVERLAY ──────────────────────────────────── */
+/* Spinner / boot overlay */
 .spinner {
   width: 36px;
   height: 36px;
@@ -452,7 +446,7 @@ option { background: var(--bg-inset); color: var(--text); }
 }
 .boot-label { font-size: 0.85rem; color: var(--text-3); }
 
-/* ── TOPBAR ──────────────────────────────────────────────────── */
+/* Topbar */
 .topbar {
   height: var(--topbar-h);
   flex-shrink: 0;
@@ -466,7 +460,7 @@ option { background: var(--bg-inset); color: var(--text); }
 .topbar-spacer { flex: 1; }
 .topbar-right { display: flex; align-items: center; gap: 8px; }
 
-/* ── MISC ────────────────────────────────────────────────────── */
+/* Misc */
 .mono { font-family: var(--font-mono); }
 .muted { color: var(--text-3); }
 .row { display: flex; align-items: center; gap: 8px; }
