@@ -257,7 +257,16 @@ export const hostBridge = {
       if (id === sessionId) onNavState?.(state);
     });
 
-    await native.scriptedOpen({ sessionId, url, width, height, frameRate, quality });
+    try {
+      await native.scriptedOpen({ sessionId, url, width, height, frameRate, quality });
+    } catch (err) {
+      // Nobody gets a handle to close() on failure, so release it all here.
+      clearInterval(keepAlive);
+      offFrame();
+      offNav();
+      for (const t of stream.getTracks()) t.stop();
+      throw err;
+    }
 
     return {
       stream,

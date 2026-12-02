@@ -54,6 +54,9 @@ export function createControlViewer({ db, uid, getMachineId, elements, onState, 
   const { stage, video, overlay, overlayTitle, overlayMessage, connectBtn, hint } = elements;
 
   let pc = null;
+  /** Bumped by every connect and teardown, so a superseded attempt can tell. */
+  let attempt = 0;
+  let connecting = false;
   let channel = null;
   let fastChannel = null;
   let videoReceiver = null;
@@ -160,16 +163,29 @@ export function createControlViewer({ db, uid, getMachineId, elements, onState, 
       showOverlay('No PC selected', 'Pick a PC to control first.', true);
       return;
     }
-    if (pc) return;
+    // A second click while the first is still waiting for the offer would
+    // open a second session and orphan the first's peer connection.
+    if (pc || connecting) return;
+    connecting = true;
+    const mine = ++attempt;
 
     showOverlay('Connecting…', 'Waiting for the PC to offer its screen.', false);
     stage.dataset.state = 'connecting';
     emitState({ connected: false, status: 'connecting' });
 
     try {
-      sessionId = await createSession(db, machineId, uid, 'control');
+      const created = await createSession(db, machineId, uid, 'control');
+      // Disconnected or switched PC meanwhile: release the row and stop.
+      if (mine !== attempt) {
+        closeSession(db, machineId, created);
+        return;
+      }
+      sessionId = created;
 
-      const offer = await waitForDescription(db, paths.sessionOffer(machineId, sessionId), 30_000);
+      const offer = await waitForDescription(db, paths.sessionOffer(machineId, sessionId), 30_000, {
+        sessionPath: paths.session(machineId, sessionId),
+      });
+      if (mine !== attempt) return;
       screen = offer.screen || screen;
       hostAllowsInput = !!offer.capabilities?.input;
       sources = offer.sources || [];
@@ -229,16 +245,20 @@ export function createControlViewer({ db, uid, getMachineId, elements, onState, 
       });
       await update(ref(db, paths.session(machineId, sessionId)), { state: 'answered' });
     } catch (err) {
+      if (mine !== attempt) return;
       await teardown();
       showOverlay('Could not connect', err.message, true);
       emitState({ connected: false, status: 'failed' });
+    } finally {
+      if (mine === attempt) connecting = false;
     }
   }
 
   /* ── disconnect ────────────────────────────────────────────── */
 
   async function disconnect(why = 'Session ended.') {
-    const wasLive = !!pc;
+    // Mid-connect counts too, or the overlay would sit on "Connecting…".
+    const wasLive = !!pc || connecting;
     await teardown();
     if (wasLive) {
       showOverlay('Disconnected', why, true);
@@ -247,6 +267,8 @@ export function createControlViewer({ db, uid, getMachineId, elements, onState, 
   }
 
   async function teardown() {
+    attempt += 1;
+    connecting = false;
     releaseKeyboard();
     clearInterval(statsTimer);
     statsTimer = null;

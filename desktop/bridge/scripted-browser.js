@@ -38,6 +38,21 @@ const DEFAULT_QUALITY = 92;
 
 const sessions = new Map(); // sessionId -> { win, width, height }
 
+/**
+ * Only web pages, ever. The URL arrives from the remote viewer (the session
+ * row, a typed address, a page's window.open), and loadURL() is privileged:
+ * handed file:///C:/... it would happily render this PC's own files into the
+ * stream, and other schemes can hand off to local protocol handlers.
+ */
+function isWebUrl(url) {
+  try {
+    const { protocol } = new URL(String(url));
+    return protocol === 'http:' || protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function openScriptedBrowser(sessionId, url, {
   width = DEFAULT_WIDTH,
   height = DEFAULT_HEIGHT,
@@ -89,11 +104,15 @@ export function openScriptedBrowser(sessionId, url, {
   // New-window requests (target=_blank, window.open) become in-place
   // navigations — there is only one tab in this session, by design.
   win.webContents.setWindowOpenHandler(({ url: target }) => {
-    win.loadURL(target).catch(() => {});
+    if (isWebUrl(target)) win.loadURL(target).catch(() => {});
     return { action: 'deny' };
   });
 
   sessions.set(sessionId, { win, width, height });
+  if (!isWebUrl(url)) {
+    onNavState?.({ url: '', title: '', canGoBack: false, canGoForward: false, loading: false, error: 'only http and https pages can be opened' });
+    return;
+  }
   win.loadURL(url).catch((err) => {
     onNavState?.({ url, title: '', canGoBack: false, canGoForward: false, loading: false, error: err.message });
   });
@@ -120,7 +139,7 @@ export function navigateScriptedBrowser(sessionId, { action, url }) {
   if (!entry) return;
   const { win } = entry;
   switch (action) {
-    case 'go': if (url) win.loadURL(url).catch(() => {}); break;
+    case 'go': if (isWebUrl(url)) win.loadURL(url).catch(() => {}); break;
     case 'back': if (win.webContents.canGoBack()) win.webContents.goBack(); break;
     case 'forward': if (win.webContents.canGoForward()) win.webContents.goForward(); break;
     case 'reload': win.webContents.reload(); break;
@@ -131,7 +150,7 @@ export function navigateScriptedBrowser(sessionId, { action, url }) {
 /** @param {{x:number,y:number}} normalised 0..1 across the session's fixed viewport */
 export function sendScriptedBrowserInput(sessionId, event) {
   const entry = sessions.get(sessionId);
-  if (!entry) return;
+  if (!entry || !event || typeof event !== 'object') return;
   const { win, width, height } = entry;
   const wc = win.webContents;
 
@@ -139,7 +158,7 @@ export function sendScriptedBrowserInput(sessionId, event) {
     case 'p': return pointerEvent(wc, event, width, height);
     case 'w': return wheelEvent(wc, event, width, height);
     case 'k': return keyEvent(wc, event);
-    case 'x': return typeText(wc, event.v);
+    case 'x': return typeText(wc, String(event.v ?? ''));
     default: return undefined;
   }
 }
@@ -220,6 +239,8 @@ function modifierList(mask) {
 }
 
 function keyEvent(wc, event) {
+  // isValidEvent() only insists on `code`; a missing `key` must not throw here.
+  if (typeof event.key !== 'string' || !event.key) return undefined;
   const keyCode = electronKeyCode(event);
   const modifiers = modifierList(event.m || 0);
 

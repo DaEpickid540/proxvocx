@@ -196,7 +196,8 @@ export function isValidEvent(event) {
         && isUnit(event.x) && isUnit(event.y)
         && ['left', 'right', 'middle'].includes(event.b ?? 'left');
     case 'pr':
-      return Number.isFinite(event.dx) && Number.isFinite(event.dy);
+      return Number.isFinite(event.dx) && Number.isFinite(event.dy)
+        && Math.abs(event.dx) <= 100_000 && Math.abs(event.dy) <= 100_000;
     case 'fps':
       return Number.isFinite(event.v) && event.v >= 1 && event.v <= 240;
     case 'res':
@@ -214,9 +215,12 @@ export function isValidEvent(event) {
       return true;
     case 'sm':
       return typeof event.v === 'string' && event.v.length > 0 && event.v.length <= 24;
+    // The same ceilings text() and clipboard() apply on the way out: a
+    // hand-built message must not be able to make the PC type for minutes.
     case 'x':
+      return typeof event.v === 'string' && event.v.length <= 4096;
     case 'c':
-      return typeof event.v === 'string';
+      return typeof event.v === 'string' && event.v.length <= 100_000;
     case 'n':
       if (event.a === 'go') return typeof event.url === 'string' && /^https?:\/\//i.test(event.url);
       return ['back', 'forward', 'reload'].includes(event.a);

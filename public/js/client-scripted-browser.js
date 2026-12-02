@@ -28,6 +28,9 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
           backBtn, forwardBtn } = elements;
 
   let pc = null;
+  /** Bumped by every connect and teardown, so a superseded attempt can tell. */
+  let attempt = 0;
+  let connecting = false;
   let channel = null;
   let shapeObserver = null;
   let shapeTimer = null;
@@ -82,15 +85,28 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
   /* ── connect ───────────────────────────────────────────────────── */
 
   async function connect(url) {
+    // A new address typed while the last one is still connecting replaces
+    // it — otherwise the first attempt's session and peer were orphaned.
+    if (pc || connecting) await teardown();
+    const mine = ++attempt;
+    connecting = true;
     const machineId = getMachineId();
     showOverlay('Opening a scripted browser tab…', 'The PC is starting a real browser tab for this page.');
     stage.dataset.state = 'connecting';
     startLoading();
 
     try {
-      sessionId = await createSession(db, machineId, uid, 'scripted', { url });
+      const created = await createSession(db, machineId, uid, 'scripted', { url });
+      if (mine !== attempt) {
+        closeSession(db, machineId, created);
+        return;
+      }
+      sessionId = created;
 
-      const offer = await waitForDescription(db, paths.sessionOffer(machineId, sessionId), 30_000);
+      const offer = await waitForDescription(db, paths.sessionOffer(machineId, sessionId), 30_000, {
+        sessionPath: paths.session(machineId, sessionId),
+      });
+      if (mine !== attempt) return;
       screen = offer.screen || screen;
 
       pc = new RTCPeerConnection({ iceServers: iceServers() });
@@ -128,9 +144,12 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
       await set(ref(db, paths.sessionAnswer(machineId, sessionId)), { type: answer.type, sdp: answer.sdp });
       await update(ref(db, paths.session(machineId, sessionId)), { state: 'answered' });
     } catch (err) {
+      if (mine !== attempt) return;
       await teardown();
       showOverlay('Could not open a scripted browser tab', err.message);
       finishLoading();
+    } finally {
+      if (mine === attempt) connecting = false;
     }
   }
 
@@ -141,7 +160,7 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
     } catch {
       return;
     }
-    if (data.t !== 'ns') return; // only navState travels host → client here
+    if (data?.t !== 'ns') return; // only navState travels host → client here
 
     navStateKnown = true;
     if (data.url) { urlInput.value = data.url; setLock(data.url); }
@@ -160,6 +179,8 @@ export function createScriptedBrowserViewer({ db, uid, getMachineId, elements, o
   }
 
   async function teardown() {
+    attempt += 1;
+    connecting = false;
     detachIce?.();
     detachIce = null;
     try { channel?.close(); } catch { /* already closed */ }

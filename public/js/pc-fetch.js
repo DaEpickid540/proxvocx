@@ -68,9 +68,14 @@ const MAX_SOCKETS = 48;
 /** Pause sending above this much queued in the channel, resume below LOW. */
 const BUFFER_HIGH = 4 * 1024 * 1024;
 const BUFFER_LOW = 1 * 1024 * 1024;
+/** A handshake that never completes is released rather than held open forever. */
+const CONNECT_TIMEOUT_MS = 90_000;
 
 export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings }) {
   const active = new Map();
+  /** Sessions accept() is still setting up, and those removed meanwhile. */
+  const pending = new Set();
+  const cancelled = new Set();
   let stopped = false;
 
   sweepStaleSessions(db, machineId).catch(() => {});
@@ -84,15 +89,23 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
     if (!session || session.mode !== 'fetch' || active.has(sessionId)) return;
     if (session.state && session.state !== 'requesting') return;
 
+    pending.add(sessionId);
     try {
       await accept(sessionId, session);
     } catch (err) {
       log?.(`fetch channel ${sessionId.slice(0, 6)} failed: ${err.message}`, 'error');
+      teardown(sessionId);
       await remove(ref(db, paths.session(machineId, sessionId))).catch(() => {});
+    } finally {
+      pending.delete(sessionId);
+      cancelled.delete(sessionId);
     }
   }, (err) => log?.(`fetch session listener failed: ${err.message}`, 'error'));
 
-  const stopRemoved = onChildRemoved(sessionsRef, (snapshot) => teardown(snapshot.key));
+  const stopRemoved = onChildRemoved(sessionsRef, (snapshot) => {
+    if (pending.has(snapshot.key)) cancelled.add(snapshot.key);
+    teardown(snapshot.key);
+  });
 
   // Socket events for every session arrive on one listener; the id carries
   // the session they belong to ("sessionId:socketId").
@@ -128,6 +141,7 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
       });
       return;
     }
+    if (stopped || cancelled.has(sessionId)) return;
 
     const pc = new RTCPeerConnection({ iceServers: iceServers(settings.turn) });
     const channel = pc.createDataChannel(FETCH_CHANNEL, { ordered: true });
@@ -136,7 +150,7 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
     const detachIce = attachIce(db, machineId, sessionId, pc, 'host');
 
     const entry = {
-      sessionId, pc, channel, detachIce,
+      sessionId, pc, channel, detachIce, clientUid: session.clientUid,
       queue: [], inFlight: 0, cancelled: new Set(),
       /** Native-engine requests still waiting for their body frames. */
       uploads: new Map(),
@@ -149,9 +163,14 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
       if (['failed', 'closed', 'disconnected'].includes(pc.connectionState)) teardown(sessionId);
       else if (pc.connectionState === 'connected') log?.('browser fast lane connected', 'good');
     });
+    entry.connectTimer = setTimeout(() => {
+      if (pc.connectionState !== 'connected') teardown(sessionId);
+    }, CONNECT_TIMEOUT_MS);
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
+    // Torn down meanwhile: writing the offer now would recreate the row.
+    if (active.get(sessionId) !== entry) return;
     await set(ref(db, paths.sessionOffer(machineId, sessionId)), {
       type: offer.type,
       sdp: offer.sdp,
@@ -161,6 +180,7 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
       },
     });
     await update(ref(db, paths.session(machineId, sessionId)), { state: 'offered' });
+    if (active.get(sessionId) !== entry) return;
 
     entry.stopAnswer = onValue(ref(db, paths.sessionAnswer(machineId, sessionId)), async (snap) => {
       const answer = snap.val();
@@ -177,6 +197,8 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
 
   function onMessage(entry, raw) {
     if (raw instanceof ArrayBuffer) {
+      // Shorter than the 5-byte frame header: DataView would throw on it.
+      if (raw.byteLength < 5) return;
       onFrame(entry, decodeFrame(raw));
       return;
     }
@@ -381,6 +403,7 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
     const entry = active.get(sessionId);
     if (!entry) return;
     active.delete(sessionId);
+    clearTimeout(entry.connectTimer);
     entry.queue.length = 0;
     entry.uploads.clear();
     for (const id of entry.sockets) bridge.wsClose(`${sessionId}:${id}`, 1001, '');
@@ -399,6 +422,12 @@ export function startFetchHost({ db, machineId, bridge, log, onStat, getSettings
       stopRemoved();
       stopWsEvents();
       for (const id of Array.from(active.keys())) teardown(id);
+    },
+    /** Closes every lane whose account is no longer in `owners` (revoked). */
+    endUnowned(owners) {
+      for (const [id, entry] of Array.from(active.entries())) {
+        if (owners?.[entry.clientUid] !== true) teardown(id);
+      }
     },
   };
 }

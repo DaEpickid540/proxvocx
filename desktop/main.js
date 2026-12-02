@@ -147,9 +147,30 @@ async function loadStore() {
   }
 }
 
-async function saveStore(value) {
+let storeWrites = Promise.resolve();
+
+/** One write at a time, so two saves never race over the same temp file. */
+function saveStore(value) {
+  const run = storeWrites.then(() => writeStore(value));
+  storeWrites = run.catch(() => {});
+  return run;
+}
+
+async function writeStore(value) {
   await fs.mkdir(path.dirname(storePath()), { recursive: true });
-  await fs.writeFile(storePath(), JSON.stringify(value, null, 2), 'utf8');
+  // Written aside and renamed into place: a crash or power cut mid-write
+  // would otherwise leave a truncated file, which loadStore() reads as empty
+  // — losing the machine id, i.e. turning this PC into a new, unpaired one.
+  const temp = `${storePath()}.tmp`;
+  await fs.writeFile(temp, JSON.stringify(value, null, 2), 'utf8');
+  try {
+    await fs.rename(temp, storePath());
+  } catch {
+    // Windows can refuse the replace while something (an indexer, antivirus)
+    // holds the old file open; a direct write is still better than none.
+    await fs.writeFile(storePath(), JSON.stringify(value, null, 2), 'utf8');
+    await fs.unlink(temp).catch(() => {});
+  }
   return value;
 }
 
@@ -218,6 +239,7 @@ async function createWindow() {
   const target = process.env.PROXVOCX_SITE_URL
     ? new URL('pc/', process.env.PROXVOCX_SITE_URL).toString()
     : `${staticServer.origin}/pc/`;
+  connectorOrigin = new URL(target).origin;
 
   if (CHROME_LIKE_USER_AGENT) mainWindow.webContents.setUserAgent(CHROME_LIKE_USER_AGENT);
 
@@ -282,7 +304,9 @@ async function createWindow() {
         },
       };
     }
-    shell.openExternal(url);
+    // Only web links go to the real browser — never file:, ms-*: or other
+    // protocol handlers, which would let page content launch local programs.
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
 
@@ -318,14 +342,50 @@ function createTray() {
 
 /* ── IPC: the bridge the page talks to ───────────────────────── */
 
+/**
+ * The bridge drives this desktop's mouse and keyboard and fetches on its
+ * network, so only the connector page itself may use it. The preload can also
+ * be inherited by the Google sign-in popup (which can redirect anywhere, and the
+ * allow-list admits any *.firebaseapp.com project), and the window could in
+ * principle be navigated elsewhere — neither of those may reach a handler.
+ */
+let connectorOrigin = null;
+
+function fromConnector(event) {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return false;
+  try {
+    return !!connectorOrigin && new URL(event.senderFrame?.url || event.sender.getURL()).origin === connectorOrigin;
+  } catch {
+    return false;
+  }
+}
+
+function handle(channel, listener) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!fromConnector(event)) throw new Error('not allowed from this page');
+    return listener(event, ...args);
+  });
+}
+
+function on(channel, listener) {
+  ipcMain.on(channel, (event, ...args) => {
+    if (!fromConnector(event)) return;
+    try {
+      listener(event, ...args);
+    } catch (err) {
+      log.warn(`${channel} failed:`, err?.message || err);
+    }
+  });
+}
+
 function registerIpc() {
-  ipcMain.handle('proxvocx:hostname', () => {
+  handle('proxvocx:hostname', () => {
     const label = process.platform === 'win32' ? 'Windows'
       : process.platform === 'darwin' ? 'Mac' : 'Linux';
     return `${os.hostname()} (${label})`;
   });
 
-  ipcMain.handle('proxvocx:fetch', async (_event, request) => {
+  handle('proxvocx:fetch', async (_event, request) => {
     // The database lane keeps the configured cap — its responses are written
     // into Firebase whole. The direct fast lane (pc-fetch.js) asks for more,
     // up to a hard ceiling, since its bytes never touch the database.
@@ -349,7 +409,7 @@ function registerIpc() {
 
   /* ── native Browser-mode engine: a browser's network stack, on the PC ── */
 
-  ipcMain.handle('proxvocx:rawFetch', async (_event, request) => {
+  handle('proxvocx:rawFetch', async (_event, request) => {
     try {
       return await rawFetch(request, { ...FETCH_CONFIG, maxResponseBytes: FAST_LANE_MAX_BYTES });
     } catch (err) {
@@ -361,7 +421,7 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('proxvocx:wsOpen', async (event, request) => {
+  handle('proxvocx:wsOpen', async (event, request) => {
     const owner = event.sender.id;
     if (!wsOwners.has(owner)) {
       wsOwners.add(owner);
@@ -375,10 +435,10 @@ function registerIpc() {
     });
     return true;
   });
-  ipcMain.on('proxvocx:wsSend', (event, { id, data }) => sendSocket(event.sender.id, id, data));
-  ipcMain.on('proxvocx:wsClose', (event, { id, code, reason }) => closeSocket(event.sender.id, id, code, reason));
+  on('proxvocx:wsSend', (event, { id, data }) => sendSocket(event.sender.id, id, data));
+  on('proxvocx:wsClose', (event, { id, code, reason }) => closeSocket(event.sender.id, id, code, reason));
 
-  ipcMain.handle('proxvocx:screenSources', async () => {
+  handle('proxvocx:screenSources', async () => {
     const sources = await desktopCapturer.getSources({
       types: ['screen'],
       thumbnailSize: { width: 0, height: 0 },
@@ -397,9 +457,9 @@ function registerIpc() {
     });
   });
 
-  ipcMain.handle('proxvocx:inputAvailable', () => inputAvailable());
+  handle('proxvocx:inputAvailable', () => inputAvailable());
 
-  ipcMain.handle('proxvocx:injectInput', async (_event, event) => {
+  handle('proxvocx:injectInput', async (_event, event) => {
     const bounds = boundsForEvent(event);
     try {
       await injectInput(event, bounds);
@@ -409,27 +469,27 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('proxvocx:loadStore', () => loadStore());
-  ipcMain.handle('proxvocx:saveStore', (_event, value) => saveStore(value));
+  handle('proxvocx:loadStore', () => loadStore());
+  handle('proxvocx:saveStore', (_event, value) => saveStore(value));
 
-  ipcMain.handle('proxvocx:getAutoLaunch', () => app.getLoginItemSettings().openAtLogin);
-  ipcMain.handle('proxvocx:setAutoLaunch', (_event, enabled) => {
+  handle('proxvocx:getAutoLaunch', () => app.getLoginItemSettings().openAtLogin);
+  handle('proxvocx:setAutoLaunch', (_event, enabled) => {
     app.setLoginItemSettings({ openAtLogin: !!enabled, openAsHidden: true });
     return app.getLoginItemSettings().openAtLogin;
   });
 
-  ipcMain.on('proxvocx:status', (_event, status) => {
+  on('proxvocx:status', (_event, status) => {
     tray?.setToolTip(`proxvocx — ${status?.text || 'idle'}`);
   });
 
-  ipcMain.on('proxvocx:activeDisplay', (_event, displayId) => {
+  on('proxvocx:activeDisplay', (_event, displayId) => {
     const display = screen.getAllDisplays().find((d) => String(d.id) === String(displayId));
     activeDisplayBounds = display?.bounds || null;
   });
 
   /* ── scripted browser: a real, JS-enabled tab for one 'scripted' session ── */
 
-  ipcMain.handle('proxvocx:scriptedOpen', (event, { sessionId, url, width, height, frameRate, quality }) => {
+  handle('proxvocx:scriptedOpen', (event, { sessionId, url, width, height, frameRate, quality }) => {
     openScriptedBrowser(sessionId, url, {
       width, height, frameRate, quality,
       onFrame: (jpeg, w, h) => {
@@ -444,19 +504,19 @@ function registerIpc() {
     return true;
   });
 
-  ipcMain.on('proxvocx:scriptedResize', (_event, { sessionId, width, height }) => {
+  on('proxvocx:scriptedResize', (_event, { sessionId, width, height }) => {
     resizeScriptedBrowser(sessionId, width, height);
   });
 
-  ipcMain.on('proxvocx:scriptedNavigate', (_event, { sessionId, action, url }) => {
+  on('proxvocx:scriptedNavigate', (_event, { sessionId, action, url }) => {
     navigateScriptedBrowser(sessionId, { action, url });
   });
 
-  ipcMain.on('proxvocx:scriptedInput', (_event, { sessionId, inputEvent }) => {
+  on('proxvocx:scriptedInput', (_event, { sessionId, inputEvent }) => {
     sendScriptedBrowserInput(sessionId, inputEvent);
   });
 
-  ipcMain.on('proxvocx:scriptedClose', (_event, { sessionId }) => {
+  on('proxvocx:scriptedClose', (_event, { sessionId }) => {
     closeScriptedBrowser(sessionId);
   });
 }

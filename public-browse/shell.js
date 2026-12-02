@@ -49,11 +49,33 @@ const sockets = new Map();        // id -> { onopen, onmessage, onclose, onerror
 
 /* ── handshake: wait for the parent's port ─────────────────────── */
 
+/**
+ * Whether `origin` may be the client that drives this shell.
+ *
+ * Whoever holds the port sees every request Scramjet makes — cookies from
+ * this origin's jar included — and chooses what gets opened. Any site could
+ * embed this page and hand it a port, so on the conventional hosting layout
+ * (`<site>-browse.web.app` next to `<site>.web.app`) only that client, or a
+ * local development server, is accepted. Any other deployment keeps the old
+ * behaviour rather than breaking; set it up the conventional way, or extend
+ * this check, to get the protection.
+ */
+function trustedParent(origin) {
+  let parent;
+  try { parent = new URL(origin); } catch { return false; }
+  if (/^(localhost|127\.0\.0\.1|\[::1\])$/.test(parent.hostname)) return true;
+  const hosted = /^(.+)-browse\.(web\.app|firebaseapp\.com)$/i.exec(location.hostname);
+  if (!hosted) return true;
+  return parent.protocol === 'https:'
+    && (parent.host === `${hosted[1]}.web.app` || parent.host === `${hosted[1]}.firebaseapp.com`);
+}
+
 const portReady = new Promise((resolve) => {
   window.addEventListener('message', function onInit(event) {
     // Only the frame that embeds us may hand over the port. Anything else
     // posting here (a proxied page included) is ignored.
     if (event.source !== window.parent || event.data?.type !== HANDSHAKE_INIT || !event.ports?.[0]) return;
+    if (!trustedParent(event.origin)) return;
     window.removeEventListener('message', onInit);
     port = event.ports[0];
     port.onmessage = onParentMessage;

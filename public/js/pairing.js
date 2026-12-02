@@ -134,6 +134,7 @@ export async function claimPairingCode(db, rawCode, uid, { timeoutMs = 25_000 } 
 function waitForOwnership(db, machineId, uid, timeoutMs) {
   return new Promise((resolve, reject) => {
     let stop = () => {};
+    let poll = null;
     const timer = setTimeout(() => {
       stop();
       reject(new PairingError('The PC did not confirm the pairing. Is it still online?', 'timeout'));
@@ -144,6 +145,7 @@ function waitForOwnership(db, machineId, uid, timeoutMs) {
       (snapshot) => {
         if (snapshot.val() !== true) return;
         clearTimeout(timer);
+        clearInterval(poll);
         stop();
         resolve();
       },
@@ -155,7 +157,7 @@ function waitForOwnership(db, machineId, uid, timeoutMs) {
 
     // The first subscribe usually fails the rules check, so poll gently until
     // the PC has added this uid and the read is permitted.
-    const poll = setInterval(async () => {
+    poll = setInterval(async () => {
       try {
         const snap = await get(ref(db, paths.owner(machineId, uid)));
         if (snap.val() === true) {

@@ -60,22 +60,46 @@ export function attachIce(db, machineId, sessionId, pc, role) {
   return () => stopInbox();
 }
 
-/** Resolves once `path` holds a session description, or rejects on timeout. */
-export function waitForDescription(db, path, timeoutMs = 30_000) {
+/**
+ * Resolves once `path` holds a session description, or rejects on timeout.
+ *
+ * With `sessionPath`, also gives up as soon as the PC refuses the session
+ * (it says why on the row) or deletes it, instead of leaving the viewer on
+ * "Connecting…" for the whole timeout and then blaming the network.
+ */
+export function waitForDescription(db, path, timeoutMs = 30_000, { sessionPath = null } = {}) {
   return new Promise((resolve, reject) => {
     let stop = () => {};
-    const timer = setTimeout(() => {
+    let stopSession = () => {};
+    let done = false;
+    const finish = (settle, value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
       stop();
-      reject(new Error('the other side did not answer in time'));
+      stopSession();
+      settle(value);
+    };
+    const timer = setTimeout(() => {
+      finish(reject, new Error('the other side did not answer in time'));
     }, timeoutMs);
 
     stop = onValue(ref(db, path), (snapshot) => {
       const value = snapshot.val();
       if (!value?.type || !value?.sdp) return;
-      clearTimeout(timer);
-      stop();
-      resolve(value);
-    });
+      finish(resolve, value);
+    }, (err) => finish(reject, err));
+
+    if (sessionPath) {
+      stopSession = onValue(ref(db, sessionPath), (snapshot) => {
+        const value = snapshot.val();
+        if (!value) finish(reject, new Error('The PC closed the session before it started.'));
+        else if (value.state === 'refused') finish(reject, new Error(value.error || 'The PC refused the session.'));
+      }, () => { /* the offer listener and the timeout still cover this */ });
+    }
+    // A listener that fired synchronously settled before its unsubscribe
+    // existed; release it now.
+    if (done) { stop(); stopSession(); }
   });
 }
 

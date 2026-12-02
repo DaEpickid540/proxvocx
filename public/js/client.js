@@ -242,7 +242,12 @@ function watchPresence(machineId) {
       openPicker({ reason: 'offline' });
     }
     if (state.selected === machineId) syncBrowserEngine();
-  }, () => { /* denied means unpaired on the PC side; the list watch handles it */ });
+  }, () => {
+    /* denied means unpaired on the PC side; the list watch handles it. The SDK
+       has cancelled this listener, so forget it — otherwise a later re-pair
+       of the same PC would never get a live presence watch again. */
+    if (state.presenceWatchers.get(machineId) === stop) state.presenceWatchers.delete(machineId);
+  });
   state.presenceWatchers.set(machineId, stop);
 }
 
@@ -1054,7 +1059,9 @@ async function main() {
   $('#browserFullscreen').addEventListener('click', () => {
     const stage = $('#browserStage');
     if (document.fullscreenElement) document.exitFullscreen();
-    else stage.requestFullscreen?.().catch(() => toast('Fullscreen was refused', 'danger'));
+    // iPhone Safari has no element fullscreen at all; say so instead of doing nothing.
+    else if (!stage.requestFullscreen) toast('This browser does not allow fullscreen here', 'info');
+    else stage.requestFullscreen().catch(() => toast('Fullscreen was refused', 'danger'));
   });
 
   $('#connectControlBtn').addEventListener('click', () => state.control.connect());
@@ -1081,7 +1088,9 @@ async function main() {
   $('#controlFullscreen').addEventListener('click', () => {
     const stage = $('#controlStage');
     if (document.fullscreenElement) document.exitFullscreen();
-    else stage.requestFullscreen?.().catch(() => toast('Fullscreen was refused', 'danger'));
+    // iPhone Safari has no element fullscreen at all; say so instead of doing nothing.
+    else if (!stage.requestFullscreen) toast('This browser does not allow fullscreen here', 'info');
+    else stage.requestFullscreen().catch(() => toast('Fullscreen was refused', 'danger'));
   });
 
   $('#quickLinks').replaceChildren(...QUICK_LINKS.map(([label, url]) => {

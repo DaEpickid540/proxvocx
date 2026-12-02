@@ -16,8 +16,18 @@ import {
   CODEC_ORDERS, STREAM_MODES, bitrateFor, tuneSender, preferCodecs, applyBitrateHints, downscaleFor,
 } from './video-tuning.js';
 
+/**
+ * A session that never gets as far as a connected peer — the viewer stalled
+ * mid-handshake but kept its tab (and so its onDisconnect) alive — would
+ * otherwise hold a screen capture and an encoder open for nobody, forever.
+ */
+const CONNECT_TIMEOUT_MS = 90_000;
+
 export function startControlHost({ db, machineId, bridge, log, onStat, getSettings, onSessionChange }) {
   const active = new Map();
+  /** Sessions accept() is still setting up, and those removed meanwhile. */
+  const pending = new Set();
+  const cancelled = new Set();
   let stopped = false;
 
   sweepStaleSessions(db, machineId).catch(() => {});
@@ -33,16 +43,24 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
     if (session.mode && session.mode !== 'control') return;
     if (session.state && session.state !== 'requesting') return;
 
+    pending.add(sessionId);
     try {
       await accept(sessionId, session);
     } catch (err) {
       log?.(`session ${sessionId.slice(0, 6)} failed: ${err.message}`, 'error');
       onStat?.('errors', 1);
+      teardown(sessionId, 'it failed to start');
       await remove(ref(db, paths.session(machineId, sessionId))).catch(() => {});
+    } finally {
+      pending.delete(sessionId);
+      cancelled.delete(sessionId);
     }
   }, (err) => log?.(`session listener failed: ${err.message}`, 'error'));
 
   const stopRemoved = onChildRemoved(sessionsRef, (snapshot) => {
+    // Removed while accept() was still awaiting: it has nothing in `active`
+    // yet for teardown() to find, so leave it a note to stop instead.
+    if (pending.has(snapshot.key)) cancelled.add(snapshot.key);
     teardown(snapshot.key, 'the client disconnected');
   });
 
@@ -83,6 +101,12 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
     const sources = bridge.capabilities.captureSilent
       ? await bridge.listScreenSources().catch(() => [])
       : [];
+
+    // The client may have gone while the capture was starting.
+    if (stopped || cancelled.has(sessionId)) {
+      for (const track of stream.getTracks()) track.stop();
+      return;
+    }
 
     const pc = new RTCPeerConnection({ iceServers: iceServers(settings.turn) });
     for (const track of stream.getTracks()) pc.addTrack(track, stream);
@@ -135,6 +159,9 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
     active.set(sessionId, entry);
     onSessionChange?.(summary());
     entry.statsTimer = watchSendQuality(entry);
+    entry.connectTimer = setTimeout(() => {
+      if (pc.connectionState !== 'connected') teardown(sessionId, 'the client never connected');
+    }, CONNECT_TIMEOUT_MS);
 
     // If the user stops sharing from the browser's own bar, drop the session.
     for (const track of stream.getTracks()) {
@@ -144,6 +171,8 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     await applyVideoTuning(entry);
+    // Torn down meanwhile: writing the offer now would recreate the row.
+    if (active.get(sessionId) !== entry) return;
 
     await set(ref(db, paths.sessionOffer(machineId, sessionId)), {
       type: offer.type,
@@ -162,6 +191,7 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
       frameRate,
     });
     await update(ref(db, paths.session(machineId, sessionId)), { state: 'offered' });
+    if (active.get(sessionId) !== entry) return;
 
     const stopAnswer = onValue(ref(db, paths.sessionAnswer(machineId, sessionId)), async (snap) => {
       const answer = snap.val();
@@ -434,6 +464,7 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
     bridge.injectInput({ t: 'ku' }).catch(() => { /* no native input backend */ });
 
     clearInterval(entry.statsTimer);
+    clearTimeout(entry.connectTimer);
     entry.stopAnswer?.();
     entry.detachIce?.();
     try { entry.channel?.close(); } catch { /* already closed */ }
@@ -459,6 +490,12 @@ export function startControlHost({ db, machineId, bridge, log, onStat, getSettin
     get sessions() { return summary(); },
     endAll(why = 'ended on the PC') {
       for (const id of Array.from(active.keys())) teardown(id, why);
+    },
+    /** Ends every session whose account is no longer in `owners` (revoked). */
+    endUnowned(owners, why = 'that account’s access was revoked') {
+      for (const [id, entry] of Array.from(active.entries())) {
+        if (owners?.[entry.clientUid] !== true) teardown(id, why);
+      }
     },
     stop() {
       stopped = true;

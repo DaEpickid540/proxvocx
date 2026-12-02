@@ -16,8 +16,14 @@ import {
   CODEC_ORDERS, bitrateFor, tuneSender, preferCodecs, applyBitrateHints,
 } from './video-tuning.js';
 
+/** See pc-control.js: a handshake that never completes must not hold a tab open forever. */
+const CONNECT_TIMEOUT_MS = 90_000;
+
 export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, getSettings, onSessionChange }) {
   const active = new Map();
+  /** Sessions accept() is still setting up, and those removed meanwhile. */
+  const pending = new Set();
+  const cancelled = new Set();
   let stopped = false;
 
   sweepStaleSessions(db, machineId).catch(() => {});
@@ -31,16 +37,22 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
     if (!session || session.mode !== 'scripted' || active.has(sessionId)) return;
     if (session.state && session.state !== 'requesting') return;
 
+    pending.add(sessionId);
     try {
       await accept(sessionId, session);
     } catch (err) {
       log?.(`scripted session ${sessionId.slice(0, 6)} failed: ${err.message}`, 'error');
       onStat?.('errors', 1);
+      teardown(sessionId, 'it failed to start');
       await remove(ref(db, paths.session(machineId, sessionId))).catch(() => {});
+    } finally {
+      pending.delete(sessionId);
+      cancelled.delete(sessionId);
     }
   }, (err) => log?.(`scripted session listener failed: ${err.message}`, 'error'));
 
   const stopRemoved = onChildRemoved(sessionsRef, (snapshot) => {
+    if (pending.has(snapshot.key)) cancelled.add(snapshot.key);
     teardown(snapshot.key, 'the client disconnected');
   });
 
@@ -85,10 +97,16 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
       ...page,
       onNavState: (state) => {
         if (entry?.channel?.readyState === 'open') {
-          entry.channel.send(JSON.stringify(buildNavState(state)));
+          try { entry.channel.send(JSON.stringify(buildNavState(state))); } catch { /* closing */ }
         }
       },
     });
+
+    // The client may have gone while the tab was opening.
+    if (stopped || cancelled.has(sessionId)) {
+      try { scripted.close(); } catch { /* already closed */ }
+      return;
+    }
 
     const pc = new RTCPeerConnection({ iceServers: iceServers(settings.turn) });
     for (const track of scripted.stream.getTracks()) pc.addTrack(track, scripted.stream);
@@ -119,6 +137,9 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
     entry = { pc, scripted, channel, page, clientUid: session.clientUid, startedAt: Date.now() };
     active.set(sessionId, entry);
     onSessionChange?.(summary());
+    entry.connectTimer = setTimeout(() => {
+      if (pc.connectionState !== 'connected') teardown(sessionId, 'the client never connected');
+    }, CONNECT_TIMEOUT_MS);
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
@@ -135,12 +156,15 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
       log?.(`could not apply the encoder settings: ${err.message}`, 'warn');
     }
 
+    // Torn down meanwhile: writing the offer now would recreate the row.
+    if (active.get(sessionId) !== entry) return;
     await set(ref(db, paths.sessionOffer(machineId, sessionId)), {
       type: offer.type,
       sdp: offer.sdp,
       screen: { width: page.width, height: page.height },
     });
     await update(ref(db, paths.session(machineId, sessionId)), { state: 'offered' });
+    if (active.get(sessionId) !== entry) return;
 
     const stopAnswer = onValue(ref(db, paths.sessionAnswer(machineId, sessionId)), async (snap) => {
       const answer = snap.val();
@@ -200,6 +224,7 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
     if (!entry) return;
     active.delete(sessionId);
 
+    clearTimeout(entry.connectTimer);
     entry.stopAnswer?.();
     entry.detachIce?.();
     try { entry.channel?.close(); } catch { /* already closed */ }
@@ -224,6 +249,12 @@ export function startScriptedBrowserHost({ db, machineId, bridge, log, onStat, g
     get sessions() { return summary(); },
     endAll(why = 'ended on the PC') {
       for (const id of Array.from(active.keys())) teardown(id, why);
+    },
+    /** Ends every session whose account is no longer in `owners` (revoked). */
+    endUnowned(owners, why = 'that account’s access was revoked') {
+      for (const [id, entry] of Array.from(active.entries())) {
+        if (owners?.[entry.clientUid] !== true) teardown(id, why);
+      }
     },
     stop() {
       stopped = true;

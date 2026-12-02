@@ -265,6 +265,30 @@ body[data-shell="desktop"] .topbar .segmented { -webkit-app-region: no-drag; }
 .switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .switch:disabled { opacity: 0.4; cursor: not-allowed; }
 
+/* ── settings tabs ───────────────────────────────────────────── */
+.tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.tab {
+  padding: 8px 14px;
+  margin-bottom: -1px;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--text-3);
+  font-size: 0.8rem;
+  cursor: pointer;
+  transition: color var(--tr), border-color var(--tr);
+}
+.tab:hover { color: var(--text); }
+.tab.active { color: var(--text); border-bottom-color: var(--accent); }
+.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.tab-panel .section-label { margin-top: 18px; }
+.tab-panel .section-label:first-child { margin-top: 0; }
+
 @media (max-width: 900px) {
   .pc-body { grid-template-columns: 1fr; }
 }
